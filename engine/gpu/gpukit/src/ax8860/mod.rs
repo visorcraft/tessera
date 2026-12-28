@@ -21,6 +21,9 @@ mod runtime_test;
 pub mod selector;
 #[cfg(test)]
 mod selector_test;
+pub mod stage;
+#[cfg(test)]
+mod stage_test;
 #[allow(dead_code)]
 mod transcode;
 #[cfg(test)]

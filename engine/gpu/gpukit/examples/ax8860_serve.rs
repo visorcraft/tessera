@@ -3,8 +3,12 @@
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 use tessera_gpukit::ax8860::bpe::{Vocab, drain_utf8};
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
-use tessera_gpukit::ax8860::selector::{
-    CodebookOrder, Selector, f16_to_f32, parse_order, select_argmax,
+use tessera_gpukit::ax8860::selector::{CodebookOrder, Selector, parse_order, select_argmax};
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+use tessera_gpukit::ax8860::stage::{
+    BankMeta, DEFAULT_PLE_CACHE, DFL_RUNTIME_INPUTS, DflSlot, HeadOutput, HeadSlot, PLE_BF16_BYTES,
+    PLE_ROW_BYTES, PleCache, VER_HEAD_INPUTS, classify_head, decode_head, finish_reason,
+    head_read_bytes, plan_dfl_inputs, plan_ver_head,
 };
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
@@ -23,13 +27,6 @@ const ROPE_HALF_BYTES: usize = ROPE_POSITIONS * ROPE_ROW_F32_BYTES;
 const BOS_TOKEN_ID: u32 = 248_044;
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 const EOS_TOKEN_ID: u32 = 248_046;
-
-#[cfg(all(feature = "ax8860", target_os = "linux"))]
-struct BankEntry {
-    file: String,
-    offset: u64,
-    bytes: u64,
-}
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 struct CmmPool<'a> {
@@ -72,8 +69,6 @@ impl Drop for CmmPool<'_> {
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 const PLE_OFFSET: u64 = 18_130_579_456;
-#[cfg(all(feature = "ax8860", target_os = "linux"))]
-const PLE_ROW_BYTES: u64 = 136;
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 struct PleConfig {
@@ -115,7 +110,8 @@ impl PleConfig {
         })
     }
 
-    fn row_ids(&self, history: &[u32]) -> Vec<u64> {
+    fn fill_row_ids(&self, history: &[u32], out: &mut Vec<u64>) {
+        out.clear();
         let cur = i64::from(*history.last().unwrap_or(&0));
         let prev1 = if history.len() >= 2 {
             i64::from(history[history.len() - 2])
@@ -130,22 +126,12 @@ impl PleConfig {
         let two = cur.wrapping_mul(self.multipliers[0]) ^ prev1.wrapping_mul(self.multipliers[1]);
         let m2 = self.multipliers.get(2).copied().unwrap_or(0);
         let three = two ^ prev2.wrapping_mul(m2);
-        let mut out = Vec::with_capacity(self.offsets.len());
         for (h, (&off, &vsz)) in self.offsets.iter().zip(self.vocab_sizes.iter()).enumerate() {
             let raw = if h < self.heads_per_ngram { two } else { three } as u64;
             let idx = (off as u64).wrapping_add(raw % (vsz.max(1) as u64));
             out.push(idx);
         }
-        out
     }
-}
-
-#[cfg(all(feature = "ax8860", target_os = "linux"))]
-fn f32_to_bf16_le(v: f32) -> [u8; 2] {
-    let bits = v.to_bits();
-    let lsb = (bits >> 16) & 1;
-    let bf16 = (bits.wrapping_add(0x7fff + lsb) >> 16) as u16;
-    bf16.to_le_bytes()
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
@@ -210,6 +196,8 @@ struct Engine {
     swap_gdn_rec: bool,
     rope: Vec<u8>,
     ple: Option<PleConfig>,
+    ple_cache: PleCache,
+    ple_row_ids: Vec<u64>,
     gguf_file: Option<std::fs::File>,
     slots: StepSlots,
     loop_model: tessera_gpukit::ax8860::Kernel,
@@ -218,10 +206,14 @@ struct Engine {
     head_model: tessera_gpukit::ax8860::Kernel,
     head_in: Vec<u64>,
     head_out: Vec<u64>,
+    head_out_kind: HeadOutput,
     dfl_model: Option<tessera_gpukit::ax8860::Kernel>,
     dfl_in: Vec<u64>,
     dfl_out: Vec<u64>,
     dfl_selector: Option<Selector>,
+    dfl_cands_buf: Vec<i32>,
+    dfl_scores_buf: Vec<f32>,
+    dfl_proj_buf: Vec<f32>,
     ver_probe: Vec<(String, u64, usize)>,
     _pool: CmmPool<'static>,
 }
@@ -386,7 +378,11 @@ impl Engine {
         Ok(())
     }
 
-    fn write_ple_embds(&self, history: &[u32], q: usize) -> Result<(), Box<dyn std::error::Error>> {
+    fn write_ple_embds(
+        &mut self,
+        history: &[u32],
+        q: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::FileExt;
         use tessera_gpukit::device::Device;
 
@@ -399,24 +395,20 @@ impl Engine {
         let write_len = (q * row_out_bytes).min(sz);
         let mapped = self.ctx.mapped(ptr, write_len).ok_or("ple_embd unmapped")?;
         let dst = unsafe { std::slice::from_raw_parts_mut(mapped.as_ptr(), write_len) };
-        let mut row_buf = [0u8; PLE_ROW_BYTES as usize];
+        let row_copy = (ple.row_elems * 2).min(PLE_BF16_BYTES);
         let mut cursor = 0usize;
         let base_len = history.len().saturating_sub(q);
         for slot in 0..q {
             let end = (base_len + slot + 1).min(history.len());
-            let row_ids = ple.row_ids(&history[..end]);
-            for rid in row_ids {
-                file.read_exact_at(&mut row_buf, PLE_OFFSET + rid * PLE_ROW_BYTES)?;
-                for block in 0..4usize {
-                    let base = block * 34;
-                    let scale = f16_to_f32(u16::from_le_bytes([row_buf[base], row_buf[base + 1]]));
-                    for &qb in &row_buf[base + 2..base + 34] {
-                        if cursor + 2 <= write_len {
-                            let v = (qb as i8) as f32 * scale;
-                            dst[cursor..cursor + 2].copy_from_slice(&f32_to_bf16_le(v));
-                            cursor += 2;
-                        }
-                    }
+            ple.fill_row_ids(&history[..end], &mut self.ple_row_ids);
+            for &rid in &self.ple_row_ids {
+                let bf16 = self.ple_cache.get_or_load(rid, |id, raw| {
+                    file.read_exact_at(raw, PLE_OFFSET + id * (PLE_ROW_BYTES as u64))
+                })?;
+                let take = row_copy.min(write_len.saturating_sub(cursor));
+                if take > 0 {
+                    dst[cursor..cursor + take].copy_from_slice(&bf16[..take]);
+                    cursor += take;
                 }
             }
         }
@@ -425,7 +417,7 @@ impl Engine {
     }
 
     fn write_step_state(
-        &self,
+        &mut self,
         pos: i32,
         kv_len: i32,
         toks: &[u32],
@@ -483,11 +475,12 @@ impl Engine {
         }
         if let Some((ptr, sz)) = self.slots.positions {
             let n_pos = if self.dflash { 8i32 } else { 1i32 };
-            let mut bytes = Vec::with_capacity((n_pos as usize) * 4);
+            let mut bytes = [0u8; 32];
             for off in 0..n_pos {
-                bytes.extend_from_slice(&(pos + off.min(q - 1)).to_le_bytes());
+                let base = (off as usize) * 4;
+                bytes[base..base + 4].copy_from_slice(&(pos + off.min(q - 1)).to_le_bytes());
             }
-            let take = bytes.len().min(sz);
+            let take = ((n_pos as usize) * 4).min(sz);
             self.ctx.upload(ptr, &bytes[..take])?;
             self.ctx.flush_cache(ptr, sz)?;
         }
@@ -583,23 +576,23 @@ impl Engine {
         0.0
     }
 
-    fn read_draft_tokens(&self, anchor_tok: u32, mask_id: u32) -> [u32; 7] {
+    fn read_draft_tokens(&mut self, anchor_tok: u32, mask_id: u32) -> [u32; 7] {
         use tessera_gpukit::device::Device;
         let mut out = [mask_id; 7];
-        let (Some(dfl), Some(&id_ptr), Some(id_sp)) = (
-            self.dfl_model.as_ref(),
-            self.dfl_out.get(4),
-            self.dfl_model.as_ref().and_then(|m| m.outputs().get(4)),
-        ) else {
+        let (Some(dfl), Some(&id_ptr)) = (self.dfl_model.as_ref(), self.dfl_out.get(4)) else {
+            return out;
+        };
+        let Some(id_sp) = dfl.outputs().get(4) else {
             return out;
         };
         let n_slots = 7usize;
-        let top_k = id_sp
-            .shape
-            .get(1)
-            .copied()
-            .filter(|&k| k > 0)
-            .map_or(16usize, |k| k as usize);
+        let top_k = if let Some(&k) = id_sp.shape.get(1).filter(|&&k| k > 0) {
+            k as usize
+        } else if id_sp.bytes >= (n_slots * 4) as u64 {
+            (id_sp.bytes as usize) / (n_slots * 4)
+        } else {
+            16usize
+        };
         let count = n_slots * top_k;
         let sz = count * 4;
         if (id_sp.bytes as usize) < sz {
@@ -610,24 +603,28 @@ impl Engine {
             return out;
         };
         let ids_raw = unsafe { std::slice::from_raw_parts(id_m.as_ptr(), sz) };
-        let mut cands = Vec::with_capacity(count);
+        self.dfl_cands_buf.clear();
         for c in ids_raw.as_chunks::<4>().0 {
-            cands.push(i32::from_le_bytes(*c));
+            self.dfl_cands_buf.push(i32::from_le_bytes(*c));
         }
-        let scores_opt = self.dfl_out.get(5).and_then(|&sp| {
+        let has_scores = if let Some(&sp) = self.dfl_out.get(5) {
             let _ = self.ctx.invalidate_cache(sp, sz);
-            self.ctx.mapped(sp, sz).map(|m| {
+            if let Some(m) = self.ctx.mapped(sp, sz) {
                 let raw = unsafe { std::slice::from_raw_parts(m.as_ptr(), sz) };
-                let mut v = Vec::with_capacity(count);
+                self.dfl_scores_buf.clear();
                 for c in raw.as_chunks::<4>().0 {
-                    v.push(f32::from_le_bytes(*c));
+                    self.dfl_scores_buf.push(f32::from_le_bytes(*c));
                 }
-                v
-            })
-        });
-        if let (Some(sel), Some(scores), Some(&proj_ptr), Some(proj_sp)) = (
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if let (Some(sel), true, Some(&proj_ptr), Some(proj_sp)) = (
             self.dfl_selector.as_ref(),
-            scores_opt.as_ref(),
+            has_scores,
             self.dfl_out.get(3),
             dfl.outputs().get(3),
         ) {
@@ -636,13 +633,19 @@ impl Engine {
                 let _ = self.ctx.invalidate_cache(proj_ptr, proj_bytes);
                 if let Some(pm) = self.ctx.mapped(proj_ptr, proj_bytes) {
                     let raw = unsafe { std::slice::from_raw_parts(pm.as_ptr(), proj_bytes) };
-                    let mut proj = Vec::with_capacity(proj_bytes / 4);
+                    self.dfl_proj_buf.clear();
                     for c in raw.as_chunks::<4>().0 {
-                        proj.push(f32::from_le_bytes(*c));
+                        self.dfl_proj_buf.push(f32::from_le_bytes(*c));
                     }
-                    match sel
-                        .select_chain(anchor_tok, &proj, &cands, scores, n_slots, top_k, mask_id)
-                    {
+                    match sel.select_chain(
+                        anchor_tok,
+                        &self.dfl_proj_buf,
+                        &self.dfl_cands_buf,
+                        &self.dfl_scores_buf,
+                        n_slots,
+                        top_k,
+                        mask_id,
+                    ) {
                         Ok(chosen) => {
                             out.copy_from_slice(&chosen[..n_slots]);
                             return out;
@@ -654,9 +657,10 @@ impl Engine {
                 }
             }
         }
+        let scores_slice = has_scores.then_some(self.dfl_scores_buf.as_slice());
         if let Ok(chosen) = select_argmax(
-            &cands,
-            scores_opt.as_deref(),
+            &self.dfl_cands_buf,
+            scores_slice,
             n_slots,
             top_k,
             TOKEN_EMBD_VOCAB as usize,
@@ -668,7 +672,7 @@ impl Engine {
     }
 
     fn run_dflash_draft(
-        &self,
+        &mut self,
         inj_pos: i32,
         inj_len: usize,
         anchor_tok: u32,
@@ -841,7 +845,7 @@ impl Engine {
     }
 
     fn prefill_batch(
-        &self,
+        &mut self,
         pos: i32,
         kv_len: i32,
         toks: &[u32],
@@ -855,7 +859,7 @@ impl Engine {
     }
 
     fn step_batch(
-        &self,
+        &mut self,
         pos: i32,
         kv_len: i32,
         toks: &[u32],
@@ -952,46 +956,31 @@ impl Engine {
 
         let mut argmaxes = Vec::new();
         if let Some(&out0) = self.head_out.first() {
-            let sz = self.head_model.outputs()[0].bytes.max(64) as usize;
-            let row_bytes = 248_320 * 4;
-            if self.dflash && sz < row_bytes {
-                self.ctx.invalidate_cache(out0, sz)?;
-                let mapped = self.ctx.mapped(out0, sz).ok_or("head_out unmapped")?;
-                let raw = unsafe { std::slice::from_raw_parts(mapped.as_ptr(), sz) };
-                for c in raw.as_chunks::<4>().0.iter().take(8) {
-                    argmaxes.push(i32::from_le_bytes(*c));
-                }
-            } else if sz >= row_bytes {
-                let n_rows = if self.dflash {
-                    (sz / row_bytes).clamp(1, 8)
-                } else {
-                    1
-                };
-                let read_sz = n_rows * row_bytes;
-                self.ctx.invalidate_cache(out0, read_sz)?;
-                let mapped = self.ctx.mapped(out0, read_sz).ok_or("head_out unmapped")?;
-                let raw = unsafe { std::slice::from_raw_parts(mapped.as_ptr(), read_sz) };
-                for r in 0..n_rows {
-                    let row = &raw[r * row_bytes..(r + 1) * row_bytes];
-                    let mut best_v = f32::NEG_INFINITY;
-                    let mut best_i = 0i32;
-                    for (idx, c) in row.as_chunks::<4>().0.iter().enumerate() {
-                        let v = f32::from_le_bytes(*c);
-                        if v.is_finite() && v > best_v {
-                            best_v = v;
-                            best_i = idx as i32;
-                        }
-                    }
-                    argmaxes.push(best_i);
-                    if self.diag && r == 0 && pos <= 6 {
-                        let st = f32_stats(row);
+            let inv_sz = head_read_bytes(self.head_out_kind).max(64);
+            self.ctx.invalidate_cache(out0, inv_sz)?;
+            let mapped = self.ctx.mapped(out0, inv_sz).ok_or("head_out unmapped")?;
+            let raw = unsafe { std::slice::from_raw_parts(mapped.as_ptr(), inv_sz) };
+            argmaxes = decode_head(self.head_out_kind, raw)?;
+            if self.diag && pos <= 6 {
+                match self.head_out_kind {
+                    HeadOutput::LogitsF32 { vocab, .. } => {
+                        let st = f32_stats(&raw[..vocab * 4]);
                         eprintln!(
-                            "  [diag] pos={pos} q={} logits=(min={:.4},max={:.4},nan={},nz={}) argmax={best_i} best={best_v:.5}",
+                            "  [diag] pos={pos} q={} logits=(min={:.4},max={:.4},nan={},nz={}) argmax={}",
                             toks.len(),
                             st.0,
                             st.1,
                             st.2,
-                            st.3
+                            st.3,
+                            argmaxes.first().copied().unwrap_or(0)
+                        );
+                    }
+                    HeadOutput::TokenIds { .. } | HeadOutput::LogitsBf16 { .. } => {
+                        eprintln!(
+                            "  [diag] pos={pos} q={} head_out={:?} ids={:?}",
+                            toks.len(),
+                            self.head_out_kind,
+                            argmaxes
                         );
                     }
                 }
@@ -1004,7 +993,7 @@ impl Engine {
     }
 
     fn step(
-        &self,
+        &mut self,
         pos: i32,
         kv_len: i32,
         tok_id: u32,
@@ -1042,48 +1031,123 @@ fn f32_stats(raw: &[u8]) -> (f32, f32, usize, usize) {
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
-fn load_bank_map(
+fn load_pack_banks(
     json_path: &std::path::Path,
-) -> Result<std::collections::HashMap<String, BankEntry>, Box<dyn std::error::Error>> {
+    default_bin: &str,
+) -> Result<
+    (
+        serde_json::Value,
+        std::collections::HashMap<String, BankMeta>,
+    ),
+    Box<dyn std::error::Error>,
+> {
     use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
     let val: serde_json::Value = serde_json::from_slice(&std::fs::read(json_path)?)?;
+    let base_dir = json_path.parent().unwrap_or(Path::new("."));
     let default_file = val
         .get("file")
         .and_then(|v| v.as_str())
-        .unwrap_or("qwen4exp-banks.bin")
-        .to_string();
-    let banks = val
+        .unwrap_or(default_bin);
+    let mut map = HashMap::new();
+    if let Some(obj) = val
         .get("banks")
+        .or_else(|| val.get("tensors"))
         .and_then(|v| v.as_object())
-        .ok_or("missing banks object in qwen4exp-banks.json")?;
-    let mut map = HashMap::with_capacity(banks.len());
-    for (name, entry) in banks {
-        let file = entry
-            .get("file")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&default_file)
-            .to_string();
-        let offset = entry
-            .get("off")
-            .or_else(|| entry.get("offset"))
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| format!("missing off for bank {name}"))?;
-        let bytes = entry
-            .get("bytes")
-            .or_else(|| entry.get("nbytes"))
-            .or_else(|| entry.get("size"))
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| format!("missing bytes for bank {name}"))?;
-        map.insert(
-            name.clone(),
-            BankEntry {
-                file,
-                offset,
-                bytes,
-            },
-        );
+    {
+        for (name, entry) in obj {
+            let rel = entry
+                .get("file")
+                .and_then(|v| v.as_str())
+                .unwrap_or(default_file);
+            let raw_path = PathBuf::from(rel);
+            let path = if raw_path.is_absolute() {
+                raw_path
+            } else {
+                base_dir.join(raw_path)
+            };
+            let offset = entry
+                .get("off")
+                .or_else(|| entry.get("offset"))
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| format!("missing off for bank {name} in {}", json_path.display()))?;
+            let bytes = entry
+                .get("bytes")
+                .or_else(|| entry.get("nbytes"))
+                .or_else(|| entry.get("size"))
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| {
+                    format!("missing bytes for bank {name} in {}", json_path.display())
+                })?;
+            if bytes > 0 {
+                map.insert(
+                    name.clone(),
+                    BankMeta {
+                        path,
+                        offset,
+                        bytes,
+                    },
+                );
+            }
+        }
     }
-    Ok(map)
+    Ok((val, map))
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+fn discover_ver_pack(
+    explicit: Option<&std::path::Path>,
+    ver_head: Option<&std::path::Path>,
+    kdir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    let head_path = ver_head?;
+    let dir = head_path.parent()?;
+    let stem = head_path.file_stem()?.to_string_lossy();
+    let kdir_banks = kdir.join("qwen4exp-banks.json");
+    let candidates = [
+        dir.join(format!("{stem}.json")),
+        dir.join(format!("{stem}_pack.json")),
+        dir.join("ver_head_pack.json"),
+        dir.join("qwen4exp-banks.json"),
+    ];
+    for cand in candidates {
+        if cand.exists() && cand != kdir_banks {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+fn alloc_stream_bank(
+    ctx: &tessera_gpukit::ax8860::Context,
+    pool: &mut CmmPool<'_>,
+    name: &str,
+    meta: &BankMeta,
+    alloc_bytes: usize,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    use tessera_gpukit::device::Device;
+    if !meta.path.exists() {
+        return Err(format!(
+            "bank tensor {name} backing file missing: {}",
+            meta.path.display()
+        )
+        .into());
+    }
+    let ptr = pool.alloc_cached(alloc_bytes)?;
+    let raw_bytes = meta.bytes as usize;
+    if raw_bytes < alloc_bytes {
+        ctx.zero(ptr, alloc_bytes)?;
+    }
+    stream_bank(ctx, &meta.path, meta.offset, raw_bytes, ptr)?;
+    if raw_bytes < alloc_bytes {
+        ctx.flush_cache(ptr, alloc_bytes)?;
+    }
+    Ok(ptr)
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
@@ -1340,11 +1404,286 @@ fn encode_chat_prompt(req: &serde_json::Value, vocab: &Vocab) -> Vec<u32> {
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
+struct ChatStats {
+    n_gen: usize,
+    round_ms: f64,
+    tps: f64,
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+fn send_error_json(stream: &mut std::net::TcpStream, headers_sent: bool, message: &str) {
+    use std::io::Write;
+    let payload = serde_json::json!({
+        "error": {
+            "message": message,
+            "type": "server_error"
+        }
+    })
+    .to_string();
+    if headers_sent {
+        let _ = stream.write_all(format!("data: {payload}\n\ndata: [DONE]\n\n").as_bytes());
+        let _ = stream.flush();
+    } else {
+        let _ = write_http(
+            stream,
+            "500 Internal Server Error",
+            "application/json",
+            &payload,
+        );
+    }
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+fn handle_chat(
+    engine: &mut Engine,
+    vocab: &Vocab,
+    stream: &mut std::net::TcpStream,
+    body: &[u8],
+    prefill_chunk: usize,
+    headers_sent: &mut bool,
+) -> Result<ChatStats, Box<dyn std::error::Error>> {
+    use std::io::Write;
+    use std::time::Instant;
+
+    let req: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let max_tokens = req
+        .get("max_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(16)
+        .max(1) as usize;
+    let stream_mode = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let prompt_ids = encode_chat_prompt(&req, vocab);
+    let vocab_size = vocab.len();
+    let dflash = engine.dflash;
+    let mode = if dflash { "dflash" } else { "decode" };
+
+    engine.reset_state()?;
+    let mut pos = 0i32;
+    let mut cur_tok = BOS_TOKEN_ID;
+    let step_inc = if dflash { 8i32 } else { 1i32 };
+    let mut history: Vec<u32> = Vec::with_capacity(prompt_ids.len() + max_tokens);
+
+    const MASK_TOKEN_ID: u32 = 248_077;
+    let mut prev_accepted = 0usize;
+    let mut next_draft = [MASK_TOKEN_ID; 7];
+    let t_prefill = Instant::now();
+    if prompt_ids.len() > 1 {
+        let pre = &prompt_ids[..prompt_ids.len() - 1];
+        cur_tok = *prompt_ids.last().unwrap_or(&BOS_TOKEN_ID);
+        if dflash {
+            let n_chunks = pre.len().div_ceil(prefill_chunk);
+            for (ci, chunk) in pre.chunks(prefill_chunk).enumerate() {
+                let is_last = ci + 1 == n_chunks;
+                history.extend_from_slice(chunk);
+                let q = chunk.len();
+                engine.prefill_batch(pos, pos + q as i32, chunk, &history, prev_accepted)?;
+                engine.commit_verify_state(pos, q)?;
+                let anchor = if is_last {
+                    cur_tok
+                } else {
+                    *chunk.last().unwrap_or(&BOS_TOKEN_ID)
+                };
+                let draft = engine.run_dflash_draft(pos, q, anchor, MASK_TOKEN_ID)?;
+                if is_last {
+                    next_draft = draft;
+                }
+                pos += q as i32;
+                prev_accepted = q;
+            }
+        } else {
+            // Skip dec_head and logits scan on non-final prompt tokens.
+            for &pt in pre {
+                history.push(pt);
+                engine.prefill_batch(pos, pos + 1, &[pt], &history, prev_accepted)?;
+                pos += 1;
+                prev_accepted = 1;
+            }
+        }
+    } else if let Some(&first) = prompt_ids.first() {
+        cur_tok = first;
+    }
+    let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
+
+    if stream_mode {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(hdr.as_bytes());
+        let _ = stream.flush();
+        *headers_sent = true;
+    }
+
+    let t_decode_wall = Instant::now();
+    let mut total_ms = 0.0f64;
+    let mut ids = Vec::with_capacity(max_tokens);
+    let mut stream_buf = Vec::new();
+    let mut hit_eos = false;
+    let mut client_closed = false;
+    let mut round_idx = 0usize;
+    while ids.len() < max_tokens && !hit_eos && !client_closed {
+        let (ms, accepted_toks) = if dflash {
+            let mut draft = [MASK_TOKEN_ID; 8];
+            draft[0] = cur_tok;
+            draft[1..8].copy_from_slice(&next_draft);
+            for &dt in &draft {
+                history.push(dt);
+            }
+            let (ms, verify_ids) =
+                engine.step_batch(pos, pos + 1, &draft, &history, prev_accepted)?;
+            history.truncate(history.len().saturating_sub(8));
+            let mut accepted = Vec::with_capacity(8);
+            let first = verify_ids[0].max(0) as u32;
+            accepted.push(first);
+            for k in 1..verify_ids.len().min(8) {
+                if draft[k] == verify_ids[k - 1].max(0) as u32 {
+                    accepted.push(verify_ids[k].max(0) as u32);
+                } else {
+                    break;
+                }
+            }
+            let n_acc = accepted.len();
+            let new_anchor = accepted[n_acc - 1];
+            prev_accepted = n_acc;
+            engine.commit_verify_state(pos, n_acc)?;
+            let t_dfl = Instant::now();
+            next_draft = engine.run_dflash_draft(pos, n_acc, new_anchor, MASK_TOKEN_ID)?;
+            let ms = ms + t_dfl.elapsed().as_secs_f64() * 1e3;
+            if engine.dflash_trace {
+                let s0 = engine.read_draft_score0();
+                let v4: Vec<i32> = verify_ids.iter().copied().take(4).collect();
+                let d4: &[u32] = &draft[..4];
+                eprintln!(
+                    "  [trace] round={round_idx} pos={pos} acc={n_acc}/8 tok={new_anchor} score={s0:.2} ver={v4:?} draft={d4:?}"
+                );
+            } else if round_idx <= 3 {
+                eprintln!("  [dflash] round={round_idx} draft={draft:?} ver={verify_ids:?}");
+            }
+            eprintln!("  [dflash] round={round_idx} pos={pos} accepted={n_acc}/8 ms={ms:.2}");
+            round_idx += 1;
+            (ms, accepted)
+        } else {
+            history.push(cur_tok);
+            let (ms, next_id) = engine.step(pos, pos + 1, cur_tok, &history)?;
+            (ms, vec![next_id.max(0) as u32])
+        };
+        total_ms += ms;
+        let n_acc = accepted_toks.len();
+        for (idx, next_u) in accepted_toks.into_iter().enumerate() {
+            if ids.len() >= max_tokens {
+                break;
+            }
+            if next_u == EOS_TOKEN_ID || next_u == IM_END_ID || next_u == BOS_TOKEN_ID {
+                hit_eos = true;
+                break;
+            }
+            if dflash {
+                if idx == 0 {
+                    history.push(cur_tok);
+                }
+                if idx + 1 < n_acc {
+                    history.push(next_u);
+                }
+            }
+            ids.push(next_u);
+            if stream_mode {
+                let piece = if vocab_size > 0 {
+                    vocab.decode_bytes(next_u, &mut stream_buf);
+                    drain_utf8(&mut stream_buf)
+                } else {
+                    format!(" {next_u}")
+                };
+                if !piece.is_empty() {
+                    let chunk = serde_json::json!({
+                        "id": "chatcmpl-ax8860",
+                        "object": "chat.completion.chunk",
+                        "model": "qwen4-35b-a3b-nvfp4",
+                        "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": null}]
+                    })
+                    .to_string();
+                    if stream
+                        .write_all(format!("data: {chunk}\n\n").as_bytes())
+                        .is_err()
+                    {
+                        client_closed = true;
+                        break;
+                    }
+                    let _ = stream.flush();
+                }
+            }
+            cur_tok = next_u;
+        }
+        pos += if dflash { n_acc as i32 } else { step_inc };
+    }
+
+    let wall_ms = t_decode_wall.elapsed().as_secs_f64() * 1e3;
+    let n_gen = ids.len();
+    let denom = n_gen.max(1) as f64;
+    let round_ms = total_ms / denom;
+    let tps = denom * 1e3 / total_ms.max(0.001);
+    let wall_tps = denom * 1e3 / wall_ms.max(0.001);
+    let wall_ms_per_tok = wall_ms / denom;
+    let reason = finish_reason(hit_eos);
+    eprintln!(
+        "  [wall] mode={mode} prompt={} prefill_ms={prefill_ms:.2} gen={n_gen} finish={reason} wall_ms={wall_ms:.2} tok/s={wall_tps:.2} ms/tok={wall_ms_per_tok:.2} npu_ms={total_ms:.2} npu_tok/s={tps:.2}",
+        prompt_ids.len()
+    );
+
+    if stream_mode {
+        if !client_closed {
+            if !stream_buf.is_empty() {
+                let tail = String::from_utf8_lossy(&stream_buf).into_owned();
+                let chunk = serde_json::json!({
+                    "id": "chatcmpl-ax8860",
+                    "object": "chat.completion.chunk",
+                    "model": "qwen4-35b-a3b-nvfp4",
+                    "choices": [{"index": 0, "delta": {"content": tail}, "finish_reason": null}]
+                })
+                .to_string();
+                let _ = stream.write_all(format!("data: {chunk}\n\n").as_bytes());
+            }
+            let done_chunk = serde_json::json!({
+                "id": "chatcmpl-ax8860",
+                "object": "chat.completion.chunk",
+                "model": "qwen4-35b-a3b-nvfp4",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": reason}],
+                "usage": {"prompt_tokens": prompt_ids.len(), "completion_tokens": n_gen, "total_tokens": prompt_ids.len() + n_gen},
+                "timings": {"predicted_n": n_gen, "predicted_ms": total_ms, "predicted_per_second": tps, "round_ms": round_ms}
+            })
+            .to_string();
+            let _ = stream.write_all(format!("data: {done_chunk}\n\ndata: [DONE]\n\n").as_bytes());
+            let _ = stream.flush();
+        }
+    } else {
+        let text = if vocab_size > 0 {
+            vocab.decode(&ids)
+        } else {
+            format!(
+                "ax8860:{mode}:tokens={n_gen}:last_id={}",
+                ids.last().copied().unwrap_or(0)
+            )
+        };
+        let resp = serde_json::json!({
+            "id": "chatcmpl-ax8860",
+            "object": "chat.completion",
+            "model": "qwen4-35b-a3b-nvfp4",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": reason}],
+            "token_ids": ids,
+            "usage": {"prompt_tokens": prompt_ids.len(), "completion_tokens": n_gen, "total_tokens": prompt_ids.len() + n_gen},
+            "timings": {"predicted_n": n_gen, "predicted_ms": total_ms, "predicted_per_second": tps, "round_ms": round_ms}
+        })
+        .to_string();
+        let _ = write_http(stream, "200 OK", "application/json", &resp);
+    }
+    Ok(ChatStats {
+        n_gen,
+        round_ms,
+        tps,
+    })
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use std::collections::HashMap;
     use std::env;
     use std::fs;
-    use std::io::Write;
     use std::net::TcpListener;
     use std::path::PathBuf;
     use std::time::Instant;
@@ -1361,12 +1700,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut dflash_trace = false;
     let mut swap_gdn_rec = false;
     let mut prefill_chunk = 1usize;
+    let mut ple_cache_entries = DEFAULT_PLE_CACHE;
     let mut dfl_axmodel =
         PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dfl_step_fused_mxfp8.axmodel");
+    let mut dfl_axmodel_explicit = false;
     let mut dflash_pack =
         PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dflash_pack.json");
+    let mut dflash_pack_explicit = false;
     let mut dflash_selector_arg: Option<PathBuf> = None;
     let mut ver_head_axmodel: Option<PathBuf> = None;
+    let mut ver_head_pack: Option<PathBuf> = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1387,11 +1730,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .parse::<usize>()?
                     .clamp(1, 8);
             }
+            "--ple-cache-entries" => {
+                ple_cache_entries = args
+                    .next()
+                    .ok_or("missing value for --ple-cache-entries")?
+                    .parse::<usize>()?;
+            }
             "--dfl-axmodel" => {
-                dfl_axmodel = PathBuf::from(args.next().ok_or("missing value for --dfl-axmodel")?)
+                dfl_axmodel = PathBuf::from(args.next().ok_or("missing value for --dfl-axmodel")?);
+                dfl_axmodel_explicit = true;
             }
             "--dflash-pack" => {
-                dflash_pack = PathBuf::from(args.next().ok_or("missing value for --dflash-pack")?)
+                dflash_pack = PathBuf::from(args.next().ok_or("missing value for --dflash-pack")?);
+                dflash_pack_explicit = true;
             }
             "--dflash-selector" => {
                 dflash_selector_arg = Some(PathBuf::from(
@@ -1408,13 +1759,44 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     args.next().ok_or("missing value for --ver-head-axmodel")?,
                 ))
             }
+            "--ver-head-pack" => {
+                ver_head_pack = Some(PathBuf::from(
+                    args.next().ok_or("missing value for --ver-head-pack")?,
+                ))
+            }
             other => return Err(format!("unexpected argument: {other}").into()),
+        }
+    }
+
+    if dfl_axmodel_explicit
+        && !dflash_pack_explicit
+        && let Some(dir) = dfl_axmodel.parent()
+    {
+        let sidecar = dir.join("dflash_pack.json");
+        if sidecar.exists() {
+            dflash_pack = sidecar;
         }
     }
 
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(kdir.join("manifest.json"))?)?;
-    let banks = load_bank_map(&kdir.join("qwen4exp-banks.json"))?;
+    let (_, banks) = load_pack_banks(&kdir.join("qwen4exp-banks.json"), "qwen4exp-banks.bin")?;
+    if banks.is_empty() {
+        return Err("missing banks object in qwen4exp-banks.json".into());
+    }
+    let ver_pack_banks: HashMap<String, BankMeta> = if let Some(pack_path) =
+        discover_ver_pack(ver_head_pack.as_deref(), ver_head_axmodel.as_deref(), &kdir)
+    {
+        let (_, map) = load_pack_banks(&pack_path, "qwen4exp-banks.bin")?;
+        eprintln!(
+            "  [init] ver_head_pack={} entries={}",
+            pack_path.display(),
+            map.len()
+        );
+        map
+    } else {
+        HashMap::new()
+    };
     let rope_path = kdir.join("rope.bin");
     let rope = if rope_path.exists() {
         fs::read(&rope_path)?
@@ -1434,7 +1816,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let ctx_ref: &'static Context = Box::leak(Box::new(Context::new(0)?));
     let mut pool = CmmPool::new(ctx_ref);
-    let mut shared: HashMap<String, u64> = HashMap::new();
+    let mut shared: HashMap<String, (u64, usize)> = HashMap::new();
     let mut slots = StepSlots {
         res_in: None,
         ple_embd: None,
@@ -1490,15 +1872,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(b) = banks.get(name)
             && b.bytes as usize <= bytes
         {
-            let ptr = pool.alloc_cached(bytes)?;
-            stream_bank(
-                ctx_ref,
-                &kdir.join(&b.file),
-                b.offset,
-                b.bytes as usize,
-                ptr,
-            )?;
-            shared.insert(name.to_string(), ptr);
+            let ptr = alloc_stream_bank(ctx_ref, &mut pool, name, b, bytes)?;
+            shared.insert(name.to_string(), (ptr, b.bytes as usize));
             loop_in.push(ptr);
             continue;
         }
@@ -1632,60 +2007,68 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let head_blob = fs::read(&head_path)?;
     let head_model = ctx_ref.load_axmodel(&head_blob)?;
     drop(head_blob);
-    let head_names: Vec<String> = if dflash && head_model.inputs().len() == 15 {
-        [
-            "res_in",
-            "mixed",
-            "final_hc_norm",
-            "final_hc_down",
-            "final_hc_down_scale",
-            "final_hc_up",
-            "final_hc_up_scale",
-            "lm_head",
-            "lm_head_scale",
-            "b_proj",
-            "b_proj_scale",
-            "w_scr",
-            "w_scr_scale",
-            "w_scr_scale2",
-            "perm_table",
-        ]
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect()
-    } else {
-        manifest_names(&manifest, if dflash { "ver_head" } else { "dec_head" })
-    };
     let mut head_in = Vec::with_capacity(head_model.inputs().len());
-    for (i, spec) in head_model.inputs().iter().enumerate() {
-        let bytes = spec.bytes.max(64) as usize;
-        if i == 0 && bytes <= loop_out_sz {
-            head_in.push(loop_out0);
-            continue;
-        }
-        let name = head_names.get(i).map(String::as_str).unwrap_or("");
-        if let Some(&ptr) = shared.get(name) {
+    if dflash && head_model.inputs().len() == VER_HEAD_INPUTS.len() {
+        let plan = plan_ver_head(
+            head_model.inputs(),
+            &shared,
+            &ver_pack_banks,
+            &banks,
+            loop_out_sz,
+        )?;
+        for slot in plan {
+            let ptr = match slot {
+                HeadSlot::LoopOut => loop_out0,
+                HeadSlot::Shared(ptr) => ptr,
+                HeadSlot::Scratch(bytes) => {
+                    let p = pool.alloc_cached(bytes)?;
+                    ctx_ref.zero(p, bytes)?;
+                    ctx_ref.flush_cache(p, bytes)?;
+                    p
+                }
+                HeadSlot::Bank {
+                    name,
+                    meta,
+                    alloc_bytes,
+                } => {
+                    let p = alloc_stream_bank(ctx_ref, &mut pool, &name, &meta, alloc_bytes)?;
+                    shared.insert(name, (p, meta.bytes as usize));
+                    p
+                }
+            };
             head_in.push(ptr);
-            continue;
         }
-        if let Some(b) = banks.get(name)
-            && b.bytes as usize <= bytes
-        {
+        eprintln!(
+            "  [init] ver_head_2stage={} inputs={}",
+            head_path.display(),
+            head_in.len()
+        );
+    } else {
+        let head_names = manifest_names(&manifest, if dflash { "ver_head" } else { "dec_head" });
+        for (i, spec) in head_model.inputs().iter().enumerate() {
+            let bytes = spec.bytes.max(64) as usize;
+            if i == 0 && bytes <= loop_out_sz {
+                head_in.push(loop_out0);
+                continue;
+            }
+            let name = head_names.get(i).map(String::as_str).unwrap_or("");
+            if let Some(&(ptr, _)) = shared.get(name) {
+                head_in.push(ptr);
+                continue;
+            }
+            if let Some(b) = ver_pack_banks.get(name).or_else(|| banks.get(name))
+                && b.bytes as usize <= bytes
+            {
+                let ptr = alloc_stream_bank(ctx_ref, &mut pool, name, b, bytes)?;
+                shared.insert(name.to_string(), (ptr, b.bytes as usize));
+                head_in.push(ptr);
+                continue;
+            }
             let ptr = pool.alloc_cached(bytes)?;
-            stream_bank(
-                ctx_ref,
-                &kdir.join(&b.file),
-                b.offset,
-                b.bytes as usize,
-                ptr,
-            )?;
+            ctx_ref.zero(ptr, bytes)?;
+            ctx_ref.flush_cache(ptr, bytes)?;
             head_in.push(ptr);
-            continue;
         }
-        let ptr = pool.alloc_cached(bytes)?;
-        ctx_ref.zero(ptr, bytes)?;
-        ctx_ref.flush_cache(ptr, bytes)?;
-        head_in.push(ptr);
     }
     let mut head_out = Vec::with_capacity(head_model.outputs().len());
     for spec in head_model.outputs() {
@@ -1695,6 +2078,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ctx_ref.flush_cache(ptr, bytes)?;
         head_out.push(ptr);
     }
+    let head_out_kind = classify_head(
+        head_model
+            .outputs()
+            .first()
+            .ok_or("head_model has no outputs")?,
+        dflash,
+        TOKEN_EMBD_VOCAB as usize,
+    )?;
+    eprintln!("  [init] head_out={head_out_kind:?}");
 
     let mut dfl_model = None;
     let mut dfl_in = Vec::new();
@@ -1702,126 +2094,69 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut dfl_selector = None;
     if dflash {
         let pack_dir = dflash_pack.parent().unwrap_or(kdir.as_path());
-        let pack_val: Option<serde_json::Value> = if dflash_pack.exists() {
-            Some(serde_json::from_slice(&fs::read(&dflash_pack)?)?)
+        if dflash_pack_explicit && !dflash_pack.exists() {
+            return Err(format!("missing --dflash-pack file: {}", dflash_pack.display()).into());
+        }
+        let (pack_val, dfl_pack_banks) = if dflash_pack.exists() {
+            let (v, m) = load_pack_banks(&dflash_pack, "dflash2-banks-mxfp8.bin")?;
+            (Some(v), m)
         } else {
-            None
+            (None, HashMap::new())
         };
-        let pack_entries: Vec<(String, BankEntry)> = if let Some(ref val) = pack_val {
-            let def_file = val
-                .get("file")
-                .and_then(|v| v.as_str())
-                .unwrap_or("dflash2-banks-mxfp8.bin");
-            let mut out = Vec::new();
-            if let Some(obj) = val
-                .get("banks")
-                .or_else(|| val.get("tensors"))
-                .and_then(|v| v.as_object())
-            {
-                for (name, e) in obj {
-                    let file = e
-                        .get("file")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(def_file)
-                        .to_string();
-                    let offset = e
-                        .get("off")
-                        .or_else(|| e.get("offset"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let bytes = e
-                        .get("bytes")
-                        .or_else(|| e.get("nbytes"))
-                        .or_else(|| e.get("size"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    if bytes > 0 {
-                        out.push((
-                            name.clone(),
-                            BankEntry {
-                                file,
-                                offset,
-                                bytes,
-                            },
-                        ));
-                    }
-                }
-            }
-            out
-        } else {
-            Vec::new()
-        };
-        let banks_dir = pack_entries.iter().find_map(|(_, e)| {
-            if e.file.contains("dflash2-banks") {
-                pack_dir.join(&e.file).parent().map(PathBuf::from)
+        let banks_dir = dfl_pack_banks.values().find_map(|e| {
+            let name = e.path.file_name()?.to_string_lossy();
+            if name.contains("dflash2-banks") {
+                e.path.parent().map(PathBuf::from)
             } else {
                 None
             }
         });
-        let mut used = vec![false; pack_entries.len()];
-        let mut bound = 0usize;
         let db = fs::read(&dfl_axmodel)?;
         let dm = ctx_ref.load_axmodel(&db)?;
         drop(db);
-        for (i, spec) in dm.inputs().iter().enumerate() {
-            let bytes = spec.bytes.max(64) as usize;
-            let raw_bytes = spec.bytes as usize;
-            let match_idx = pack_entries
-                .iter()
-                .enumerate()
-                .find(|(idx, (n, e))| {
-                    !used[*idx]
-                        && !spec.name.is_empty()
-                        && n == &spec.name
-                        && e.bytes as usize == raw_bytes
-                })
-                .map(|(idx, _)| idx);
-            if let Some(idx) = match_idx {
-                let (_, e) = &pack_entries[idx];
-                let fpath = pack_dir.join(&e.file);
-                if fpath.exists() {
-                    let p = pool.alloc_cached(bytes)?;
-                    if raw_bytes < bytes {
+        let plan = plan_dfl_inputs(
+            dm.inputs(),
+            DFL_RUNTIME_INPUTS,
+            &dfl_pack_banks,
+            &ver_pack_banks,
+            &shared,
+            &banks,
+        )?;
+        let mut bound = 0usize;
+        let mut reused = 0usize;
+        for slot in plan {
+            let ptr = match slot {
+                DflSlot::Runtime(bytes) => {
+                    if bytes > 256 * 1024 * 1024 {
+                        pool.alloc_uncached(bytes)?
+                    } else {
+                        let p = pool.alloc_cached(bytes)?;
                         ctx_ref.zero(p, bytes)?;
-                    }
-                    stream_bank(ctx_ref, &fpath, e.offset, raw_bytes, p)?;
-                    if raw_bytes < bytes {
                         ctx_ref.flush_cache(p, bytes)?;
+                        p
                     }
-                    used[idx] = true;
-                    bound += 1;
-                    dfl_in.push(p);
-                    continue;
                 }
-            }
-            eprintln!(
-                "  [dfl_in unbound {i:02}] name={} bytes={} shape={:?}",
-                spec.name, spec.bytes, spec.shape
-            );
-            let ptr = if bytes > 256 * 1024 * 1024 {
-                pool.alloc_uncached(bytes)?
-            } else {
-                let p = pool.alloc_cached(bytes)?;
-                ctx_ref.zero(p, bytes)?;
-                ctx_ref.flush_cache(p, bytes)?;
-                p
+                DflSlot::Shared(ptr) => {
+                    reused += 1;
+                    ptr
+                }
+                DflSlot::Bank {
+                    name,
+                    meta,
+                    alloc_bytes,
+                } => {
+                    bound += 1;
+                    alloc_stream_bank(ctx_ref, &mut pool, &name, &meta, alloc_bytes)?
+                }
             };
             dfl_in.push(ptr);
         }
         eprintln!(
-            "  [init] dflash_pack={} bound={bound}/{} inputs={}",
+            "  [init] dfl_model={} pack={} bound={bound} shared={reused} runtime={DFL_RUNTIME_INPUTS} inputs={}",
+            dfl_axmodel.display(),
             dflash_pack.display(),
-            pack_entries.len(),
             dm.inputs().len()
         );
-        for (idx, (name, e)) in pack_entries.iter().enumerate() {
-            if !used[idx] {
-                eprintln!(
-                    "  [init] dflash_pack unbound: {name} file={} bytes={}",
-                    e.file, e.bytes
-                );
-            }
-        }
         for (i, sp) in dm.outputs().iter().enumerate() {
             let bytes = sp.bytes.max(64) as usize;
             let ptr = pool.alloc_cached(bytes)?;
@@ -1852,6 +2187,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let has_selector = dfl_selector.is_some();
     let rope_bytes = rope.len();
     let gguf_file = gguf_path.as_ref().and_then(|p| fs::File::open(p).ok());
+    let ple_heads = ple.as_ref().map_or(0, |p| p.offsets.len());
     let mut engine = Engine {
         ctx: ctx_ref.clone(),
         dflash,
@@ -1861,6 +2197,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         swap_gdn_rec,
         rope,
         ple,
+        ple_cache: PleCache::new(ple_cache_entries),
+        ple_row_ids: Vec::with_capacity(ple_heads),
         gguf_file,
         slots,
         loop_model,
@@ -1869,10 +2207,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         head_model,
         head_in,
         head_out,
+        head_out_kind,
         dfl_model,
         dfl_in,
         dfl_out,
         dfl_selector,
+        dfl_cands_buf: Vec::new(),
+        dfl_scores_buf: Vec::new(),
+        dfl_proj_buf: Vec::new(),
         ver_probe,
         _pool: pool,
     };
@@ -1881,7 +2223,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&bind_addr)?;
     eprintln!(
-        "ax8860_serve ready on http://{bind_addr} mode={mode} vocab={vocab_size} rope_bytes={rope_bytes} gguf_embd={has_gguf} ple={has_ple} selector={has_selector} load={:.2}s",
+        "ax8860_serve ready on http://{bind_addr} mode={mode} vocab={vocab_size} rope_bytes={rope_bytes} gguf_embd={has_gguf} ple={has_ple} ple_cache={ple_cache_entries} selector={has_selector} load={:.2}s",
         t_load.elapsed().as_secs_f64()
     );
 
@@ -1911,7 +2253,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             ("GET", "/metrics") => {
                 let resp = format!(
-                    "ax8860_requests_total {req_total}\nax8860_tokens_total {tok_total}\nax8860_last_round_ms {last_round_ms:.3}\nax8860_last_tok_per_sec {last_tps:.2}\n"
+                    "ax8860_requests_total {req_total}\nax8860_tokens_total {tok_total}\nax8860_last_round_ms {last_round_ms:.3}\nax8860_last_tok_per_sec {last_tps:.2}\nax8860_ple_cache_hits {}\nax8860_ple_cache_misses {}\nax8860_ple_cache_entries {}\n",
+                    engine.ple_cache.hits(),
+                    engine.ple_cache.misses(),
+                    engine.ple_cache.len()
                 );
                 let _ = write_http(&mut stream, "200 OK", "text/plain", &resp);
             }
@@ -1927,235 +2272,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = write_http(&mut stream, "200 OK", "application/json", &resp);
             }
             ("POST", "/v1/chat/completions") => {
-                let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-                let max_tokens = req
-                    .get("max_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(16)
-                    .max(1) as usize;
-                let stream_mode = req.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-                let prompt_ids = encode_chat_prompt(&req, &vocab);
-                engine.reset_state()?;
-                let mut pos = 0i32;
-                let mut cur_tok = BOS_TOKEN_ID;
-                let step_inc = if dflash { 8i32 } else { 1i32 };
-                let mut history: Vec<u32> = Vec::with_capacity(prompt_ids.len() + max_tokens);
-
-                const MASK_TOKEN_ID: u32 = 248_077;
-                let mut prev_accepted = 0usize;
-                let mut next_draft = [MASK_TOKEN_ID; 7];
-                let t_prefill = Instant::now();
-                if prompt_ids.len() > 1 {
-                    let pre = &prompt_ids[..prompt_ids.len() - 1];
-                    cur_tok = *prompt_ids.last().unwrap_or(&BOS_TOKEN_ID);
-                    if dflash {
-                        let n_chunks = pre.len().div_ceil(prefill_chunk);
-                        for (ci, chunk) in pre.chunks(prefill_chunk).enumerate() {
-                            let is_last = ci + 1 == n_chunks;
-                            history.extend_from_slice(chunk);
-                            let q = chunk.len();
-                            engine.prefill_batch(
-                                pos,
-                                pos + q as i32,
-                                chunk,
-                                &history,
-                                prev_accepted,
-                            )?;
-                            engine.commit_verify_state(pos, q)?;
-                            let anchor = if is_last {
-                                cur_tok
-                            } else {
-                                *chunk.last().unwrap_or(&BOS_TOKEN_ID)
-                            };
-                            let draft = engine.run_dflash_draft(pos, q, anchor, MASK_TOKEN_ID)?;
-                            if is_last {
-                                next_draft = draft;
-                            }
-                            pos += q as i32;
-                            prev_accepted = q;
-                        }
-                    } else {
-                        for &pt in pre {
-                            history.push(pt);
-                            let (_, _) = engine.step(pos, pos + 1, pt, &history)?;
-                            pos += 1;
-                            prev_accepted = 1;
-                        }
+                let mut headers_sent = false;
+                match handle_chat(
+                    &mut engine,
+                    &vocab,
+                    &mut stream,
+                    &body,
+                    prefill_chunk,
+                    &mut headers_sent,
+                ) {
+                    Ok(stats) => {
+                        req_total += 1;
+                        tok_total += stats.n_gen as u64;
+                        last_round_ms = stats.round_ms;
+                        last_tps = stats.tps;
                     }
-                } else if let Some(&first) = prompt_ids.first() {
-                    cur_tok = first;
-                }
-                let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
-
-                if stream_mode {
-                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-                    let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.flush();
-                }
-
-                let t_decode_wall = Instant::now();
-                let mut total_ms = 0.0f64;
-                let mut ids = Vec::with_capacity(max_tokens);
-                let mut stream_buf = Vec::new();
-                let mut hit_eos = false;
-                let mut round_idx = 0usize;
-                while ids.len() < max_tokens && !hit_eos {
-                    let (ms, accepted_toks) = if dflash {
-                        let mut draft = [MASK_TOKEN_ID; 8];
-                        draft[0] = cur_tok;
-                        draft[1..8].copy_from_slice(&next_draft);
-                        for &dt in &draft {
-                            history.push(dt);
-                        }
-                        let (ms, verify_ids) =
-                            engine.step_batch(pos, pos + 1, &draft, &history, prev_accepted)?;
-                        history.truncate(history.len().saturating_sub(8));
-                        let mut accepted = Vec::with_capacity(8);
-                        let first = verify_ids[0].max(0) as u32;
-                        accepted.push(first);
-                        for k in 1..verify_ids.len().min(8) {
-                            if draft[k] == verify_ids[k - 1].max(0) as u32 {
-                                accepted.push(verify_ids[k].max(0) as u32);
-                            } else {
-                                break;
-                            }
-                        }
-                        let n_acc = accepted.len();
-                        let new_anchor = accepted[n_acc - 1];
-                        prev_accepted = n_acc;
-                        engine.commit_verify_state(pos, n_acc)?;
-                        let t_dfl = Instant::now();
-                        next_draft =
-                            engine.run_dflash_draft(pos, n_acc, new_anchor, MASK_TOKEN_ID)?;
-                        let ms = ms + t_dfl.elapsed().as_secs_f64() * 1e3;
-                        if engine.dflash_trace {
-                            let s0 = engine.read_draft_score0();
-                            let v4: Vec<i32> = verify_ids.iter().copied().take(4).collect();
-                            let d4: &[u32] = &draft[..4];
-                            eprintln!(
-                                "  [trace] round={round_idx} pos={pos} acc={n_acc}/8 tok={new_anchor} score={s0:.2} ver={v4:?} draft={d4:?}"
-                            );
-                        } else if round_idx <= 3 {
-                            eprintln!(
-                                "  [dflash] round={round_idx} draft={draft:?} ver={verify_ids:?}"
-                            );
-                        }
-                        eprintln!(
-                            "  [dflash] round={round_idx} pos={pos} accepted={n_acc}/8 ms={ms:.2}"
-                        );
-                        round_idx += 1;
-                        (ms, accepted)
-                    } else {
-                        history.push(cur_tok);
-                        let (ms, next_id) = engine.step(pos, pos + 1, cur_tok, &history)?;
-                        (ms, vec![next_id.max(0) as u32])
-                    };
-                    total_ms += ms;
-                    let n_acc = accepted_toks.len();
-                    for (idx, next_u) in accepted_toks.into_iter().enumerate() {
-                        if ids.len() >= max_tokens {
-                            break;
-                        }
-                        if next_u == EOS_TOKEN_ID || next_u == IM_END_ID || next_u == BOS_TOKEN_ID {
-                            hit_eos = true;
-                            break;
-                        }
-                        if dflash {
-                            if idx == 0 {
-                                history.push(cur_tok);
-                            }
-                            if idx + 1 < n_acc {
-                                history.push(next_u);
-                            }
-                        }
-                        ids.push(next_u);
-                        if stream_mode {
-                            let piece = if vocab_size > 0 {
-                                vocab.decode_bytes(next_u, &mut stream_buf);
-                                drain_utf8(&mut stream_buf)
-                            } else {
-                                format!(" {next_u}")
-                            };
-                            if !piece.is_empty() {
-                                let chunk = serde_json::json!({
-                                    "id": "chatcmpl-ax8860",
-                                    "object": "chat.completion.chunk",
-                                    "model": "qwen4-35b-a3b-nvfp4",
-                                    "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": null}]
-                                })
-                                .to_string();
-                                if stream
-                                    .write_all(format!("data: {chunk}\n\n").as_bytes())
-                                    .is_err()
-                                {
-                                    hit_eos = true;
-                                    break;
-                                }
-                                let _ = stream.flush();
-                            }
-                        }
-                        cur_tok = next_u;
+                    Err(err) => {
+                        eprintln!("  [error] /v1/chat/completions: {err}");
+                        send_error_json(&mut stream, headers_sent, &err.to_string());
                     }
-                    pos += if dflash { n_acc as i32 } else { step_inc };
-                }
-                let wall_ms = t_decode_wall.elapsed().as_secs_f64() * 1e3;
-                let n_gen = ids.len().max(1);
-                let round_ms = total_ms / (n_gen as f64);
-                let tps = (n_gen as f64) * 1e3 / total_ms.max(0.001);
-                let wall_tps = (n_gen as f64) * 1e3 / wall_ms.max(0.001);
-                let wall_ms_per_tok = wall_ms / (n_gen as f64);
-                eprintln!(
-                    "  [wall] mode={mode} prompt={} prefill_ms={prefill_ms:.2} gen={n_gen} wall_ms={wall_ms:.2} tok/s={wall_tps:.2} ms/tok={wall_ms_per_tok:.2} npu_ms={total_ms:.2} npu_tok/s={tps:.2}",
-                    prompt_ids.len()
-                );
-                req_total += 1;
-                tok_total += n_gen as u64;
-                last_round_ms = round_ms;
-                last_tps = tps;
-                if stream_mode {
-                    if !stream_buf.is_empty() {
-                        let tail = String::from_utf8_lossy(&stream_buf).into_owned();
-                        let chunk = serde_json::json!({
-                            "id": "chatcmpl-ax8860",
-                            "object": "chat.completion.chunk",
-                            "model": "qwen4-35b-a3b-nvfp4",
-                            "choices": [{"index": 0, "delta": {"content": tail}, "finish_reason": null}]
-                        })
-                        .to_string();
-                        let _ = stream.write_all(format!("data: {chunk}\n\n").as_bytes());
-                    }
-                    let done_chunk = serde_json::json!({
-                        "id": "chatcmpl-ax8860",
-                        "object": "chat.completion.chunk",
-                        "model": "qwen4-35b-a3b-nvfp4",
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": prompt_ids.len(), "completion_tokens": n_gen, "total_tokens": prompt_ids.len() + n_gen},
-                        "timings": {"predicted_n": n_gen, "predicted_ms": total_ms, "predicted_per_second": tps, "round_ms": round_ms}
-                    })
-                    .to_string();
-                    let _ = stream
-                        .write_all(format!("data: {done_chunk}\n\ndata: [DONE]\n\n").as_bytes());
-                    let _ = stream.flush();
-                } else {
-                    let text = if vocab_size > 0 {
-                        vocab.decode(&ids)
-                    } else {
-                        format!(
-                            "ax8860:{mode}:tokens={n_gen}:last_id={}",
-                            ids.last().copied().unwrap_or(0)
-                        )
-                    };
-                    let resp = serde_json::json!({
-                        "id": "chatcmpl-ax8860",
-                        "object": "chat.completion",
-                        "model": "qwen4-35b-a3b-nvfp4",
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
-                        "token_ids": ids,
-                        "usage": {"prompt_tokens": prompt_ids.len(), "completion_tokens": n_gen, "total_tokens": prompt_ids.len() + n_gen},
-                        "timings": {"predicted_n": n_gen, "predicted_ms": total_ms, "predicted_per_second": tps, "round_ms": round_ms}
-                    })
-                    .to_string();
-                    let _ = write_http(&mut stream, "200 OK", "application/json", &resp);
                 }
             }
             _ => {
