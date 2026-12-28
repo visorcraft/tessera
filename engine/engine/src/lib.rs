@@ -58,8 +58,8 @@ pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
 pub use tessera_engine_forward::probe::{Launch, Probe};
 pub use tessera_engine_forward::recipe::{
-    DEFAULT_RAM_CAP, draft_knobs, draft_recipe, graph_stateful, host_tier_split, layer_knobs,
-    lower_recipe,
+    DEFAULT_RAM_CAP, draft_knobs, draft_recipe, graph_stateful, host_tier_split,
+    host_tier_split_with, layer_knobs, lower_recipe,
 };
 pub use tessera_engine_forward::{
     BoundedKvConfig, BoundedKvMode, DenseScorer, Lower, Model, ModelInput, StepInput, StepRunner,
@@ -216,6 +216,8 @@ pub struct Engine {
     /// Per-slot pre-encoded visual prompt state for multimodal models.
     slot_visual: Vec<Option<VisualPrompt>>,
     kv_store: Option<tessera_kv::KvStore>,
+    /// Slots whose GPU page-table rows hold compacted remote indices.
+    compacted_slots: Vec<u32>,
     /// Whether slots carry state that a kept prefix cannot restore.
     stateful: bool,
     recurrent: bool,
@@ -455,6 +457,7 @@ impl Engine {
             ple_guard: None,
             slot_visual: vec![None; slots],
             kv_store: None,
+            compacted_slots: Vec::new(),
             pending_copies: Vec::new(),
             pending_state_ops: Some(Vec::new()),
             stateful,
@@ -907,6 +910,7 @@ impl Engine {
                 }
             }
             self.upload_tables(tables)?;
+            self.prepare_remote_tables(tables, rows)?;
             self.runner.bind_all(&bound);
             let fed = self
                 .ple

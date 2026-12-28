@@ -89,6 +89,9 @@ pub struct Device {
     /// Shared paged KV row capacity across all slots.
     #[serde(skip)]
     pub kept_rows: Option<usize>,
+    /// Allow local VRAM KV smaller than one session when tiered.
+    #[serde(skip)]
+    pub tiered_kept: bool,
     /// Current physical paged KV rows when growing dynamically.
     #[serde(skip)]
     pub kept_alloc_rows: Option<usize>,
@@ -198,6 +201,7 @@ impl Default for Device {
             legacy: Vec::new(),
             kept: dense(),
             kept_rows: None,
+            tiered_kept: false,
             kept_alloc_rows: None,
             index_rows: None,
             config: None,
@@ -296,6 +300,7 @@ impl Device {
         self.made = recipe.rules.clone();
         self.kept = recipe.kept;
         self.kept_rows = recipe.kept_rows;
+        self.tiered_kept = recipe.tiered_kept;
         self.index_rows = recipe.index_rows;
         self.config = recipe.config.clone();
         self.changed()
@@ -321,6 +326,7 @@ impl Device {
             launch: Default::default(),
             kept: self.kept,
             kept_rows: self.kept_rows,
+            tiered_kept: self.tiered_kept,
             index_rows: self.index_rows,
             rules: self.made.clone(),
             config: self.config.clone(),

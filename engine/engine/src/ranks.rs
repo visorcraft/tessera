@@ -774,6 +774,12 @@ impl Engine {
             self.kv_store = None;
             return Ok(());
         }
+        if let Some(remote_pages) = self.open_remote_pool(cfg, page)? {
+            let lanes = self.lanes.as_mut().expect("lanes");
+            lanes.enable_tier(remote_pages, Box::new(tessera_kv::Aged::default()));
+            self.kv_store = None;
+            return Ok(());
+        }
         self.runner.stash_host_kv(None);
         let (r, n) = (self.runner.plan().rank, self.runner.plan().ranks);
         let meta = self.runner.kept_page_meta(page).ok_or(Error::RowPlace)?;

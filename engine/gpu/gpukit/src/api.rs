@@ -302,6 +302,9 @@ pub trait Api: Sync + Sized + 'static {
     fn sync_event(&self) -> Result<Handle, Error>;
     fn record_event(&self, event: Handle, stream: Handle) -> Result<(), Error>;
     fn wait_event(&self, stream: Handle, event: Handle) -> Result<(), Error>;
+    fn sync_event_host(&self, _event: Handle) -> Result<(), Error> {
+        Ok(())
+    }
     /// Milliseconds from `from` to `to`, once both are done.
     fn elapsed(&self, from: Handle, to: Handle) -> Result<f32, Error>;
     /// The address of `module`'s global `name`, if it has one.
@@ -547,20 +550,18 @@ impl<A: Api> Context<A> {
 
     /// Records sync event `slot` on `lane`.
     pub fn record_lane(&self, lane: u8, slot: usize) -> Result<(), Error> {
-        self.locked(|a| {
-            let stream = self.stream_of(a, lane)?;
-            let ev = self.event_of(a, slot)?;
-            a.record_event(ev, stream)
-        })
+        self.locked(|a| a.record_event(self.event_of(a, slot)?, self.stream_of(a, lane)?))
     }
 
     /// Makes `lane` wait on sync event `slot`.
     pub fn wait_lane(&self, lane: u8, slot: usize) -> Result<(), Error> {
-        self.locked(|a| {
-            let stream = self.stream_of(a, lane)?;
-            let ev = self.event_of(a, slot)?;
-            a.wait_event(stream, ev)
-        })
+        self.locked(|a| a.wait_event(self.stream_of(a, lane)?, self.event_of(a, slot)?))
+    }
+
+    /// Blocks host until sync event `slot` completes.
+    pub fn sync_lane(&self, slot: usize) -> Result<(), Error> {
+        let ev = self.locked(|a| self.event_of(a, slot))?;
+        self.0.api.sync_event_host(ev)
     }
 
     /// Copies pinned `bytes` to the device on the active lane.

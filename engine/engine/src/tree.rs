@@ -399,6 +399,7 @@ impl Engine {
         let prep = (|| -> Result<(), Error> {
             self.runner.replan_shared(plan)?;
             self.upload_tables(tables)?;
+            self.prepare_remote_tables(tables, rows)?;
             self.runner.bind_all(&bound);
             let _ = self.feed_with_ple(&ple_feeds, &[], 0, rows, filled, None, None, &mut feeds)?;
             Ok(())
@@ -483,6 +484,7 @@ impl Engine {
         let prep = (|| -> Result<(), Error> {
             self.runner.replan_shared(plan)?;
             self.upload_tables(tables)?;
+            self.prepare_remote_tables(tables, &[])?;
             self.runner.bind_all(&bound);
             let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
             self.runner.feed(&views)?;

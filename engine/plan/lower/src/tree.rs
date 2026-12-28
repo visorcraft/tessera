@@ -126,6 +126,8 @@ pub struct Tree<'a> {
     pub(crate) kept_forms: Vec<&'static dyn Load>,
     /// Shared paged KV row capacity across all slots.
     pub kept_rows: Option<usize>,
+    /// Allow local VRAM KV smaller than one session when tiered.
+    pub tiered_kept: bool,
     /// Current physical paged KV rows when growing dynamically.
     pub kept_alloc_rows: Option<usize>,
     /// Split `(kv_vram_rows, index_vram_rows)` for sparse MLA models.
@@ -391,6 +393,7 @@ impl<'a> Tree<'a> {
             act_dtypes: pins.act_dtypes,
             kept_forms,
             kept_rows: None,
+            tiered_kept: false,
             kept_alloc_rows: None,
             index_rows: None,
             compute: Compute::default(),

@@ -11,7 +11,7 @@ macro_rules! shared_api {
         end_capture: ($end:ident, $end_label:literal),
         replay: ($replay:ident, $replay_label:literal),
         unload: ($module:ident, $exec:ident, $graph:ident, $stream:ident),
-        events: ($event:ident, $record:ident, $wait_ev:ident, $elapsed:ident, $unevent:ident),
+        events: ($event:ident, $record:ident, $wait_ev:ident, $sync_ev:ident, $elapsed:ident, $unevent:ident),
         global: $global:ident,
         load: ($load:ident, $load_label:literal),
         function: ($func:ident, $func_label:literal),
@@ -258,6 +258,11 @@ macro_rules! shared_api {
             self.check(code, stringify!($wait_ev))
         }
 
+        fn sync_event_host(&self, event: $crate::api::Handle) -> Result<(), $crate::Error> {
+            let code = unsafe { (self.$sync_ev)(event) };
+            self.check(code, stringify!($sync_ev))
+        }
+
         fn global(&self, module: $crate::api::Handle, name: &::std::ffi::CStr) -> Option<u64> {
             let (mut at, mut size) = (0, 0);
             let code = unsafe { (self.$global)(&mut at, &mut size, module, name.as_ptr()) };
@@ -460,6 +465,10 @@ impl<A: Api> Device for Context<A> {
 
     fn wait_lane(&self, lane: u8, slot: usize) -> Result<(), Error> {
         Context::wait_lane(self, lane, slot)
+    }
+
+    fn sync_lane(&self, slot: usize) -> Result<(), Error> {
+        Context::sync_lane(self, slot)
     }
 
     fn queue_upload(&self, ptr: u64, pinned: &[u8]) -> Result<(), Error> {

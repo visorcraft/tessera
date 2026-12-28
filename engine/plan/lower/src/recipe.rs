@@ -52,6 +52,9 @@ pub struct Recipe {
     /// Shared paged KV row capacity across all slots.
     #[serde(default)]
     pub kept_rows: Option<usize>,
+    /// Allow local VRAM KV smaller than one session when tiered.
+    #[serde(default)]
+    pub tiered_kept: bool,
     /// Split `(kv_vram_rows, index_vram_rows)` for sparse MLA models.
     #[serde(default)]
     pub index_rows: Option<(usize, usize)>,
@@ -96,6 +99,7 @@ impl Default for Recipe {
             launch: Launching::default(),
             kept: dense(),
             kept_rows: None,
+            tiered_kept: false,
             index_rows: None,
             rules: Vec::new(),
             config: None,

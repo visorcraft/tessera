@@ -255,7 +255,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .map(|b| device_buf::<D>(b).device_ptr())
             .collect()
     }
-
     fn fire(
         &self,
         kernel: &<D as Device>::Kernel,
@@ -265,8 +264,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     ) -> Result<(), Error> {
         fire_shape(self.ctx, kernel, shape, shared, args)
     }
-
-    /// Passes each argument by position, then enqueues.
     fn launch(&self, step: usize, idx: usize, launch: &Call) -> Result<(), Error> {
         self.launch_with(step, idx, launch, None)
     }
@@ -337,21 +334,16 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         grid.launch(&plan.steps[step].kernel, &items, &kept, &values)
     }
 
-    /// Holds the device queue for the next launches, if able.
     fn close(&self) -> Result<(), Error> {
         let held = self.ctx.gate()?;
         self.gated.set(if held { HELD } else { 0 });
         Ok(())
     }
-
-    /// Lets held launches run.
     fn open(&self) {
         if self.gated.replace(0) > 0 {
             self.ctx.release();
         }
     }
-
-    /// Drains the device stream.
     pub(crate) fn finish_ctx(&self) -> Result<(), Error> {
         self.fence.check_access(self.ctx)?;
         self.ctx.finish()?;
@@ -399,6 +391,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             && !profile_skip
             && !metal_skip
             && !marked_skip
+            && !self.kv.remote.as_ref().is_some_and(|r| r.step_active())
             && !self.resident[steps.clone()].contains(&true)
             && self.base.plan.id != 0
     }
@@ -427,7 +420,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.base.bound.get(&DimName::Rows).copied().unwrap_or(0) as u64
             });
         let l2 = self.resolve_l2_persist(rows, &steps);
-        if cross && !profiled && self.eager(rows, &steps) {
+        let r_act = self.kv.remote.as_ref().is_some_and(|r| r.step_active());
+        if cross && !profiled && (self.eager(rows, &steps) || r_act) {
             return self.run_eager(l2, steps, timed, maintain, sums);
         }
         if !self.can_record(&steps) {
@@ -443,7 +437,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.maintain_pager(maintain, &steps, sums)?;
                 return Ok((None, None));
             }
-            let drain = wait || self.has_extra_lanes(&steps);
+            let drain = wait || r_act || self.has_extra_lanes(&steps);
             let plain = |r: &Self| {
                 r.ctx.with_l2_persist(l2, || {
                     r.launch_all(steps.clone(), None, false)
@@ -593,19 +587,29 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             let mut at = 0usize;
             while at < order.len() {
                 let (rel, i, step) = order[at];
+                if let (Some(r), Some(idx)) = (&self.kv.remote, i) {
+                    r.before_step(
+                        idx,
+                        |s| self.buffer(s).device_ptr(),
+                        |d| self.base.bound.get(&d).copied().unwrap_or(0) as usize,
+                    )
+                    .map_err(Capture::Err)?;
+                }
                 let lane = eff_lanes[at];
                 sync.before(self.ctx, at, lane)?;
-                let Some(i) = i else {
+                let advance = if let Some(i) = i {
+                    exec.run_step(at, i, sums.as_deref_mut())?
+                } else {
                     bar(exec.waves.before(&ordered, at, true))?;
                     self.stage(step, stamps.map(|st| (st, rel)))?;
                     bar(exec.waves.reset(at + 1))?;
-                    sync.after(self.ctx, at, lane)?;
-                    at += 1;
-                    continue;
+                    1
                 };
-                let advance = exec.run_step(at, i, sums.as_deref_mut())?;
                 for d in 0..advance {
                     sync.after(self.ctx, at + d, lane)?;
+                    if let (Some(r), Some(idx)) = (&self.kv.remote, order[at + d].1) {
+                        r.after_step(idx).map_err(Capture::Err)?;
+                    }
                 }
                 at += advance;
             }
@@ -615,6 +619,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             }
             Ok(())
         })();
+        if let Some(r) = &self.kv.remote {
+            r.end_step();
+        }
         let end = waves.active().then(|| {
             let b = self.ctx.barrier();
             self.ctx.set_concurrent(false);
@@ -642,102 +649,82 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn base(&self) -> &Base {
         &self.base
     }
-
     fn base_mut(&mut self) -> &mut Base {
         &mut self.base
     }
     fn attic_bytes(&self) -> u64 {
-        let f = |b: &Buffer| device_buf::<D>(b).attic_bytes();
-        self.base.held.buffers().map(f).sum()
+        self.base
+            .held
+            .buffers()
+            .map(|b| device_buf::<D>(b).attic_bytes())
+            .sum()
     }
-
     fn validate_plan(&self, plan: &Plan) -> Result<(), Error> {
         self.validate_plan_impl(plan)
     }
-
     fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
         self.replan_with(plan, None)
     }
-
     fn replan_shared(&mut self, plan: Arc<Plan>) -> Result<(), Error> {
         self.replan_shared_with(plan, None)
     }
-
     fn gather(&mut self, plan: &Plan, jobs: &mut Vec<kernels::Pending>) {
         let ctx = self.ctx;
         jobs.extend((self.compiled).pending(&plan.steps, D::BACKEND, |j| kernels::ready(ctx, j)));
     }
-
     fn build(&mut self, mut jobs: Vec<kernels::Pending>) -> Result<(), Error> {
         kernels::merge(&mut jobs);
         self.build_jobs(&jobs, 0)
     }
-
     fn stage_weights(&mut self, plan: &Plan) -> Result<(), Error> {
         self.stage_weights_impl(plan)
     }
-
     fn drop_extra_weights(&mut self, base: &Plan) -> Result<(), Error> {
         self.drop_extra_weights_impl(base)
     }
-
     fn refresh(&mut self) -> Result<Vec<Reload>, Error> {
         self.check_ready()?;
         let mut all = std::mem::take(&mut self.missed);
         all.extend(self.reload_with(None)?);
         Ok(all)
     }
-
     fn marks(&mut self, step: usize) -> Result<Option<Marks>, Error> {
         self.marks_impl(step)
     }
-
     fn write(&mut self, slot: Slot, src: View) -> Result<(), Error> {
         self.write_staged(slot, src, None)
     }
-
     fn write_at(&mut self, slot: Slot, offset: usize, bytes: &[u8]) -> Result<(), Error> {
         self.write_at_staged(slot, offset, bytes, None)
     }
-
     fn read(&self, slot: Slot) -> Result<Tensor, Error> {
         self.read_staged(slot, None)
     }
-
     fn read_many(&self, slots: &[Slot]) -> Result<Vec<Tensor>, Error> {
         self.read_many_staged(slots, None)
     }
-
     fn step_attrs(&self, step: usize) -> Option<KernelAttrs> {
         self.attrs.get(step).copied().flatten()
     }
-
     fn dump(&self) -> Result<Vec<PathBuf>, Error> {
         self.write_files(&self.base.plan)
     }
-
     fn launching(&mut self, launching: Launching) {
         self.launching = launching;
         self.drop_graphs();
     }
-
     fn knobs(&mut self, knobs: &Knobs, chip: &str) {
         if self.knobs != *knobs || self.chip != chip {
-            self.knobs = knobs.clone();
-            self.chip = chip.to_owned();
+            (self.knobs, self.chip) = (knobs.clone(), chip.to_owned());
             self.drop_graphs();
         }
     }
-
     fn persist(&mut self, grid: Box<dyn Grid>) -> Result<(), Error> {
         self.check_ready()?;
-        *self.grid.get_mut() = Some(grid);
-        self.grid_plan = None;
+        (*self.grid.get_mut(), self.grid_plan) = (Some(grid), None);
         self.sync_grid();
-        let plan = self.base.plan.clone();
-        self.ready(&plan)
+        self.ready(&self.base.plan.clone())
     }
-
     fn profiling(&mut self, on: bool) {
         if !on && let Some(stamps) = &mut self.stamps {
             stamps.discard();
@@ -747,29 +734,18 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             grid.profiling(on);
         }
     }
-
     fn take_profile(&mut self) -> Option<tessera_run::Profile> {
         let _ = self.flush_stamps();
         self.base.profile.as_mut().map(std::mem::take)
     }
-
     fn check_ready(&self) -> Result<(), Error> {
         Runner::check_ready(self)
     }
-
     fn address(&self, slot: Slot) -> Option<u64> {
-        Runner::check_ready(self).ok()?;
-        Some(self.slot_ptr(slot))
+        Runner::check_ready(self).ok().map(|()| self.slot_ptr(slot))
     }
-
-    fn copy_from(
-        &mut self,
-        dst: Slot,
-        dst_byte_off: usize,
-        src_addr: u64,
-        bytes: usize,
-    ) -> Result<(), Error> {
-        self.copy_from_impl(dst, dst_byte_off, src_addr, bytes, None)
+    fn copy_from(&mut self, dst: Slot, off: usize, src: u64, bytes: usize) -> Result<(), Error> {
+        self.copy_from_impl(dst, off, src, bytes, None)
     }
 
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error> {
@@ -802,22 +778,18 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn device(&self) -> String {
         format!("{} {}", D::BACKEND, self.ctx.name())
     }
-
     fn platform(&self) -> tessera_gpukit::Platform {
         self.ctx.platform()
     }
-
     fn precision(&self) -> tessera_lower::Precision {
         tessera_lower::Precision::of(D::BACKEND)
     }
-
     fn can_sample_rows(&self) -> bool {
         self.can_sample_draws()
     }
     fn can_screen_rows(&mut self, rows: usize, vocab: usize) -> bool {
         self.can_screen_draws(rows, vocab)
     }
-
     fn sample_rows(
         &mut self,
         s: Slot,
@@ -826,7 +798,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     ) -> Result<Option<Vec<u32>>, Error> {
         self.draw_rows(s, v, r)
     }
-
     fn sample_rows_into(
         &mut self,
         s: Slot,
@@ -837,7 +808,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     ) -> Result<bool, Error> {
         self.draw_rows_into(s, v, r, dst, slot)
     }
-
     fn verify_rows(
         &mut self,
         s: Slot,
@@ -846,7 +816,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     ) -> Result<Option<Vec<Drawn>>, Error> {
         self.verify_draws(s, v, r)
     }
-
     fn make_room(&mut self, bytes: u64) -> Result<(), Error> {
         self.shrink_shelf(bytes)
     }
@@ -859,15 +828,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn upload_held_weight(
         &mut self,
-        weight: u32,
+        w: u32,
         part: Option<u8>,
         slot: Slot,
         slot_bytes: usize,
         bytes: &[u8],
     ) -> Result<(), Error> {
-        self.upload_held_weight_impl(weight, part, slot, slot_bytes, bytes, None)
+        self.upload_held_weight_impl(w, part, slot, slot_bytes, bytes, None)
     }
-
     fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
         self.check_ready()?;
         self.kv.download(self.ctx, &self.base, p, g, dst)
@@ -891,6 +859,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn move_kv_pages(&mut self, kind: tessera_kv::Move, p: &[(u32, u32)]) -> Result<bool, Error> {
         self.check_ready()?;
         self.kv.copy(&self.base.held, &self.base.plan, kind, p)
+    }
+    fn remote_kv(&mut self, op: tessera_run::host_layout::RemoteKvOp) -> Result<bool, Error> {
+        self.check_ready()?;
+        let (ok, clear) = self.kv.remote_op(self.ctx, &self.base.plan, op)?;
+        if clear {
+            self.clear_graphs()?;
+        }
+        Ok(ok)
     }
     fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
         self.copy_state_dev(slot, snap, save)
