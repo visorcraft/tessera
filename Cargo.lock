@@ -2847,7 +2847,9 @@ name = "tessera-command"
 version = "0.1.0"
 dependencies = [
  "include_dir",
+ "serde",
  "serde_json",
+ "sha2",
  "tessera-bundle",
  "tessera-chat",
  "tessera-engine",
@@ -3906,6 +3908,10 @@ dependencies = [
 name = "tessera-kv"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tessera-testkit",
  "thiserror",
 ]
 
@@ -4906,6 +4912,7 @@ name = "tessera-testkit"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "tessera-graph",
  "tessera-mem",
  "tessera-trace",

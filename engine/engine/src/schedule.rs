@@ -542,7 +542,13 @@ impl<'a> Batch<'a> {
                     && (st || s.fed >= self.slot_floor[s.slot as usize])
                 {
                     let d = (s.prompt_len, s.fed, s.fed);
-                    let l = CoalesceLeader::of(s.slot, &s.request.tokens, d, Some(&s.snaps));
+                    let l = CoalesceLeader::of(
+                        s.slot,
+                        &s.request.tokens,
+                        d,
+                        Some(&s.snaps),
+                        s.request.steering.namespace,
+                    );
                     ls.push(if s.pending() > 0 { l } else { l.fixed() });
                 }
             }
@@ -590,6 +596,7 @@ impl<'a> Batch<'a> {
     fn admit(&mut self) -> Result<(), Error> {
         while let Some(front) = self.paused.front() {
             let tokens: Vec<u32> = front.pending.iter().copied().collect();
+            let ns = front.request.steering.namespace;
             let has_vis = front.request.visual.is_some();
             let prompt_lp = front.request.prompt_logprobs.is_some();
             if let Some(need) = self
@@ -605,10 +612,7 @@ impl<'a> Batch<'a> {
                 false => tokens.len().saturating_sub(1),
             };
             let placed = match &mut self.kept {
-                Some(kept) if exact => kept.admit_exact_snap(&tokens, limit),
-                Some(kept) => kept
-                    .admit(&tokens, limit)
-                    .map(|(s, k)| ExactAdopt::plain(s, k)),
+                Some(kept) => kept.admit_scoped(&tokens, limit, (exact, 0), ns),
                 None => self.free.pop().map(|s| ExactAdopt::plain(s, 0)),
             };
             let Some(ad) = placed else {
@@ -625,6 +629,7 @@ impl<'a> Batch<'a> {
             seq.marks = self.plan_marks(&tokens, skip, &seq.request);
             self.coalesce_cuts[ad.slot as usize].clear();
             self.slot_floor[ad.slot as usize] = 0;
+            self.engine.steer_slot(ad.slot, seq.request.steering)?;
             self.engine
                 .set_slot_visual(ad.slot, seq.request.visual.clone());
             self.active.push(seq);
@@ -665,6 +670,7 @@ impl<'a> Batch<'a> {
             let snaps = SnapTrack::adopted(ad.snaps, ad.restored);
             let mut seq = Seq::new(ad.slot, request, sink, skip, snaps);
             seq.marks = marks;
+            self.engine.steer_slot(ad.slot, seq.request.steering)?;
             self.engine
                 .set_slot_visual(ad.slot, seq.request.visual.clone());
             if skip > 0 {
