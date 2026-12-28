@@ -114,6 +114,14 @@ impl<'a> CmmPool<'a> {
         self.ptrs.push(ptr);
         Ok(ptr)
     }
+
+    pub fn alloc_zeroed(&mut self, bytes: usize) -> Result<u64, tessera_gpukit::Error> {
+        use tessera_gpukit::device::Device;
+        let ptr = self.alloc_cached(bytes)?;
+        self.ctx.zero(ptr, bytes)?;
+        self.ctx.flush_cache(ptr, bytes)?;
+        Ok(ptr)
+    }
 }
 
 #[cfg(feature = "ax8860")]
@@ -133,4 +141,65 @@ pub fn free_io(ctx: &tessera_gpukit::ax8860::Context, inputs: &[u64], outputs: &
     for &ptr in inputs.iter().chain(outputs) {
         ctx.free(ptr);
     }
+}
+
+/// Streams `bytes` from `path` at `offset` into mapped CMM `dst_ptr`.
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+pub fn stream_bank(
+    ctx: &tessera_gpukit::ax8860::Context,
+    path: &Path,
+    offset: u64,
+    bytes: usize,
+    dst_ptr: u64,
+) -> Result<(), Box<dyn Error>> {
+    use std::fs::File;
+    use std::io::{Read, Seek, SeekFrom};
+    use tessera_gpukit::device::Device;
+
+    let mapped = ctx.mapped(dst_ptr, bytes).ok_or("mapped pointer missing")?;
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let chunk_cap = 64usize * 1024 * 1024;
+    let mut done = 0usize;
+    while done < bytes {
+        let step = (bytes - done).min(chunk_cap);
+        let slice = unsafe { std::slice::from_raw_parts_mut(mapped.as_ptr().add(done), step) };
+        file.read_exact(slice)?;
+        done += step;
+    }
+    ctx.flush_cache(dst_ptr, bytes)?;
+    Ok(())
+}
+
+/// Loads `path` and prints its input and output tensor specs.
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+pub fn inspect_axmodel(
+    ctx: &tessera_gpukit::ax8860::Context,
+    path: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let data = std::fs::read(path)?;
+    let model = ctx.load_axmodel(&data)?;
+    let label = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("model.axmodel");
+    println!(
+        "AXMODEL {label} file_bytes={} inputs={} outputs={}",
+        data.len(),
+        model.inputs().len(),
+        model.outputs().len()
+    );
+    for (i, spec) in model.inputs().iter().enumerate() {
+        println!(
+            "  in[{i:02}]  bytes={:12} shape={:?}",
+            spec.bytes, spec.shape
+        );
+    }
+    for (i, spec) in model.outputs().iter().enumerate() {
+        println!(
+            "  out[{i:02}] bytes={:12} shape={:?}",
+            spec.bytes, spec.shape
+        );
+    }
+    Ok(())
 }

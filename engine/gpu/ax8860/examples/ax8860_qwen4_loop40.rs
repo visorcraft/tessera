@@ -1,7 +1,7 @@
 //! Drives Qwen4-35B `dec_loop40` chained into `dec_head` on AX8860P.
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
-use tessera_ax8860::runner::{CmmPool, bench_sync, load_bank_map};
+use tessera_ax8860::runner::{CmmPool, bench_sync, load_bank_map, stream_bank};
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 fn find_kernel_inputs(
@@ -30,33 +30,6 @@ fn find_kernel_inputs(
         );
     }
     Ok(out)
-}
-
-#[cfg(all(feature = "ax8860", target_os = "linux"))]
-fn stream_bank(
-    ctx: &tessera_gpukit::ax8860::Context,
-    path: &std::path::Path,
-    offset: u64,
-    bytes: usize,
-    dst_ptr: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use std::fs::File;
-    use std::io::{Read, Seek, SeekFrom};
-    use tessera_gpukit::device::Device;
-
-    let mapped = ctx.mapped(dst_ptr, bytes).ok_or("mapped pointer missing")?;
-    let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(offset))?;
-    let chunk_cap = 64usize * 1024 * 1024;
-    let mut done = 0usize;
-    while done < bytes {
-        let step = (bytes - done).min(chunk_cap);
-        let slice = unsafe { std::slice::from_raw_parts_mut(mapped.as_ptr().add(done), step) };
-        file.read_exact(slice)?;
-        done += step;
-    }
-    ctx.flush_cache(dst_ptr, bytes)?;
-    Ok(())
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
