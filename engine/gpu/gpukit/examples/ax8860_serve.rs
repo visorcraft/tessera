@@ -2,6 +2,10 @@
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 use tessera_gpukit::ax8860::bpe::{Vocab, drain_utf8};
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+use tessera_gpukit::ax8860::selector::{
+    CodebookOrder, Selector, f16_to_f32, parse_order, select_argmax,
+};
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 const TOKEN_EMBD_OFFSET: u64 = 39_891_066_880;
@@ -137,30 +141,6 @@ impl PleConfig {
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = ((bits >> 10) & 0x1f) as u32;
-    let mant = (bits & 0x03ff) as u32;
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign);
-        }
-        let mut e = 1u32;
-        let mut m = mant;
-        while (m & 0x0400) == 0 {
-            m <<= 1;
-            e += 1;
-        }
-        let f_exp = 127 - 15 - (e - 1);
-        return f32::from_bits(sign | (f_exp << 23) | ((m & 0x03ff) << 13));
-    }
-    if exp == 31 {
-        return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
-    }
-    f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
-}
-
-#[cfg(all(feature = "ax8860", target_os = "linux"))]
 fn f32_to_bf16_le(v: f32) -> [u8; 2] {
     let bits = v.to_bits();
     let lsb = (bits >> 16) & 1;
@@ -241,6 +221,7 @@ struct Engine {
     dfl_model: Option<tessera_gpukit::ax8860::Kernel>,
     dfl_in: Vec<u64>,
     dfl_out: Vec<u64>,
+    dfl_selector: Option<Selector>,
     ver_probe: Vec<(String, u64, usize)>,
     _pool: CmmPool<'static>,
 }
@@ -602,47 +583,86 @@ impl Engine {
         0.0
     }
 
-    fn read_draft_tokens(&self, mask_id: u32) -> [u32; 7] {
+    fn read_draft_tokens(&self, anchor_tok: u32, mask_id: u32) -> [u32; 7] {
         use tessera_gpukit::device::Device;
         let mut out = [mask_id; 7];
-        let Some(&id_ptr) = self.dfl_out.get(4) else {
+        let (Some(dfl), Some(&id_ptr), Some(id_sp)) = (
+            self.dfl_model.as_ref(),
+            self.dfl_out.get(4),
+            self.dfl_model.as_ref().and_then(|m| m.outputs().get(4)),
+        ) else {
             return out;
         };
-        let sz = 7 * 16 * 4;
+        let n_slots = 7usize;
+        let top_k = id_sp
+            .shape
+            .get(1)
+            .copied()
+            .filter(|&k| k > 0)
+            .map_or(16usize, |k| k as usize);
+        let count = n_slots * top_k;
+        let sz = count * 4;
+        if (id_sp.bytes as usize) < sz {
+            return out;
+        }
         let _ = self.ctx.invalidate_cache(id_ptr, sz);
         let Some(id_m) = self.ctx.mapped(id_ptr, sz) else {
             return out;
         };
         let ids_raw = unsafe { std::slice::from_raw_parts(id_m.as_ptr(), sz) };
-        let ids = ids_raw.as_chunks::<4>().0;
+        let mut cands = Vec::with_capacity(count);
+        for c in ids_raw.as_chunks::<4>().0 {
+            cands.push(i32::from_le_bytes(*c));
+        }
         let scores_opt = self.dfl_out.get(5).and_then(|&sp| {
             let _ = self.ctx.invalidate_cache(sp, sz);
-            self.ctx
-                .mapped(sp, sz)
-                .map(|m| unsafe { std::slice::from_raw_parts(m.as_ptr(), sz) })
+            self.ctx.mapped(sp, sz).map(|m| {
+                let raw = unsafe { std::slice::from_raw_parts(m.as_ptr(), sz) };
+                let mut v = Vec::with_capacity(count);
+                for c in raw.as_chunks::<4>().0 {
+                    v.push(f32::from_le_bytes(*c));
+                }
+                v
+            })
         });
-        for k in 0..7usize {
-            let mut best_id = None;
-            let mut best_s = f32::NEG_INFINITY;
-            if let Some(s_raw) = scores_opt {
-                let scores = s_raw.as_chunks::<4>().0;
-                for j in 0..16usize {
-                    let raw = i32::from_le_bytes(ids[k * 16 + j]);
-                    let s = f32::from_le_bytes(scores[k * 16 + j]);
-                    if (0..248_320).contains(&raw) && s.is_finite() && s > best_s {
-                        best_s = s;
-                        best_id = Some(raw as u32);
+        if let (Some(sel), Some(scores), Some(&proj_ptr), Some(proj_sp)) = (
+            self.dfl_selector.as_ref(),
+            scores_opt.as_ref(),
+            self.dfl_out.get(3),
+            dfl.outputs().get(3),
+        ) {
+            let proj_bytes = proj_sp.bytes as usize;
+            if proj_bytes >= n_slots * sel.rank() * 4 && proj_bytes.is_multiple_of(4) {
+                let _ = self.ctx.invalidate_cache(proj_ptr, proj_bytes);
+                if let Some(pm) = self.ctx.mapped(proj_ptr, proj_bytes) {
+                    let raw = unsafe { std::slice::from_raw_parts(pm.as_ptr(), proj_bytes) };
+                    let mut proj = Vec::with_capacity(proj_bytes / 4);
+                    for c in raw.as_chunks::<4>().0 {
+                        proj.push(f32::from_le_bytes(*c));
+                    }
+                    match sel
+                        .select_chain(anchor_tok, &proj, &cands, scores, n_slots, top_k, mask_id)
+                    {
+                        Ok(chosen) => {
+                            out.copy_from_slice(&chosen[..n_slots]);
+                            return out;
+                        }
+                        Err(err) => {
+                            eprintln!("  [warn] dflash selector error: {err}; falling back");
+                        }
                     }
                 }
-            } else {
-                let raw = i32::from_le_bytes(ids[k * 16]);
-                if (0..248_320).contains(&raw) {
-                    best_id = Some(raw as u32);
-                }
             }
-            if let Some(id) = best_id {
-                out[k] = id;
-            }
+        }
+        if let Ok(chosen) = select_argmax(
+            &cands,
+            scores_opt.as_deref(),
+            n_slots,
+            top_k,
+            TOKEN_EMBD_VOCAB as usize,
+            mask_id,
+        ) {
+            out.copy_from_slice(&chosen[..n_slots]);
         }
         out
     }
@@ -817,7 +837,7 @@ impl Engine {
                 }
             }
         }
-        Ok(self.read_draft_tokens(mask_id))
+        Ok(self.read_draft_tokens(anchor_tok, mask_id))
     }
 
     fn prefill_batch(
@@ -1094,6 +1114,122 @@ fn stream_bank(
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
+fn load_selector(
+    explicit: Option<&std::path::Path>,
+    pack_val: Option<&serde_json::Value>,
+    pack_dir: &std::path::Path,
+    banks_dir: Option<&std::path::Path>,
+    model_rank: Option<usize>,
+) -> Result<Option<Selector>, Box<dyn std::error::Error>> {
+    use std::path::PathBuf;
+
+    let sel_meta = pack_val.and_then(|v| v.get("selector"));
+    let meta_rank = sel_meta
+        .and_then(|s| s.get("rank"))
+        .and_then(|v| v.as_u64())
+        .map(|r| r as usize);
+    let meta_order = if let Some(arr) = sel_meta
+        .and_then(|s| s.get("order"))
+        .and_then(|v| v.as_array())
+    {
+        if arr.len() != 2 {
+            return Err("selector order in dflash_pack.json must have 2 entries".into());
+        }
+        let a = arr[0].as_str().ok_or("selector order[0] must be string")?;
+        let b = arr[1].as_str().ok_or("selector order[1] must be string")?;
+        parse_order(a, b)?
+    } else {
+        CodebookOrder::PredFirst
+    };
+
+    let target: Option<(PathBuf, u64, Option<usize>, usize, CodebookOrder, &str)> =
+        if let Some(path) = explicit {
+            let rank = meta_rank
+                .or(model_rank)
+                .ok_or("cannot determine selector rank for --dflash-selector")?;
+            Some((path.to_path_buf(), 0, None, rank, meta_order, ""))
+        } else if let Some(meta) = sel_meta
+            && let Some(raw_file) = meta.get("file").and_then(|v| v.as_str())
+        {
+            if let Some(dt) = meta.get("dtype").and_then(|v| v.as_str())
+                && dt != "f16"
+            {
+                return Err(format!("unsupported selector dtype {dt} (expected f16)").into());
+            }
+            let p = PathBuf::from(raw_file);
+            let resolved = if p.is_absolute() {
+                p
+            } else if pack_dir.join(&p).exists() {
+                pack_dir.join(&p)
+            } else if let Some(bdir) = banks_dir
+                && bdir.join(&p).exists()
+            {
+                bdir.join(&p)
+            } else {
+                pack_dir.join(&p)
+            };
+            if !resolved.exists() {
+                eprintln!(
+                    "  [init] dflash_selector missing at {}, falling back to dfl_out[05] argmax",
+                    resolved.display()
+                );
+                return Ok(None);
+            }
+            let off = meta.get("off").and_then(|v| v.as_u64()).unwrap_or(0);
+            let rows = meta
+                .get("rows")
+                .and_then(|v| v.as_u64())
+                .map(|r| r as usize);
+            let rank = meta_rank
+                .or(model_rank)
+                .ok_or("missing selector rank in dflash_pack.json")?;
+            Some((resolved, off, rows, rank, meta_order, ""))
+        } else {
+            let mut found = None;
+            for dir in banks_dir.into_iter().chain(std::iter::once(pack_dir)) {
+                let candidate = dir.join("dflash2-selector-f16.bin");
+                if candidate.exists() {
+                    let rank = model_rank
+                        .ok_or("cannot determine selector rank from dfl_step output[03] shape")?;
+                    found = Some((
+                        candidate,
+                        0,
+                        None,
+                        rank,
+                        CodebookOrder::PredFirst,
+                        " auto-discovered",
+                    ));
+                    break;
+                }
+            }
+            found
+        };
+
+    let Some((path, off, rows, rank, order, tag)) = target else {
+        eprintln!("  [init] dflash_selector not found, falling back to dfl_out[05] argmax");
+        return Ok(None);
+    };
+    let sel = Selector::from_file(&path, off, rows, rank, order)?;
+    if let Some(mr) = model_rank
+        && sel.rank() != mr
+    {
+        return Err(format!(
+            "selector rank {} does not match model output[03] rank {mr}",
+            sel.rank()
+        )
+        .into());
+    }
+    eprintln!(
+        "  [init] dflash_selector{tag}={} rows={} rank={} order={:?}",
+        path.display(),
+        sel.vocab(),
+        sel.rank(),
+        sel.order()
+    );
+    Ok(Some(sel))
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
 fn manifest_names(manifest: &serde_json::Value, key: &str) -> Vec<String> {
     manifest["kernels"][key]["in"]
         .as_array()
@@ -1229,6 +1365,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dfl_step_fused_mxfp8.axmodel");
     let mut dflash_pack =
         PathBuf::from("/mnt/models/release_35b_v2_1228/pack_fused/dflash_pack.json");
+    let mut dflash_selector_arg: Option<PathBuf> = None;
     let mut ver_head_axmodel: Option<PathBuf> = None;
 
     let mut args = env::args().skip(1);
@@ -1255,6 +1392,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--dflash-pack" => {
                 dflash_pack = PathBuf::from(args.next().ok_or("missing value for --dflash-pack")?)
+            }
+            "--dflash-selector" => {
+                dflash_selector_arg = Some(PathBuf::from(
+                    args.next().ok_or("missing value for --dflash-selector")?,
+                ))
             }
             "--dfl-inject-axmodel" => {
                 let _ = args
@@ -1557,10 +1699,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut dfl_model = None;
     let mut dfl_in = Vec::new();
     let mut dfl_out = Vec::new();
+    let mut dfl_selector = None;
     if dflash {
         let pack_dir = dflash_pack.parent().unwrap_or(kdir.as_path());
-        let pack_entries: Vec<(String, BankEntry)> = if dflash_pack.exists() {
-            let val: serde_json::Value = serde_json::from_slice(&fs::read(&dflash_pack)?)?;
+        let pack_val: Option<serde_json::Value> = if dflash_pack.exists() {
+            Some(serde_json::from_slice(&fs::read(&dflash_pack)?)?)
+        } else {
+            None
+        };
+        let pack_entries: Vec<(String, BankEntry)> = if let Some(ref val) = pack_val {
             let def_file = val
                 .get("file")
                 .and_then(|v| v.as_str())
@@ -1604,6 +1751,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             Vec::new()
         };
+        let banks_dir = pack_entries.iter().find_map(|(_, e)| {
+            if e.file.contains("dflash2-banks") {
+                pack_dir.join(&e.file).parent().map(PathBuf::from)
+            } else {
+                None
+            }
+        });
         let mut used = vec![false; pack_entries.len()];
         let mut bound = 0usize;
         let db = fs::read(&dfl_axmodel)?;
@@ -1676,9 +1830,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("  [dfl_out {i:02}] bytes={} shape={:?}", sp.bytes, sp.shape);
             dfl_out.push(ptr);
         }
+        let model_rank = dm.outputs().get(3).and_then(|sp| {
+            if sp.shape.len() >= 2 && sp.shape[1] > 0 {
+                Some(sp.shape[1] as usize)
+            } else if sp.bytes > 0 && (sp.bytes as usize).is_multiple_of(8 * 4) {
+                Some((sp.bytes as usize) / (8 * 4))
+            } else {
+                None
+            }
+        });
+        dfl_selector = load_selector(
+            dflash_selector_arg.as_deref(),
+            pack_val.as_ref(),
+            pack_dir,
+            banks_dir.as_deref(),
+            model_rank,
+        )?;
         dfl_model = Some(dm);
     }
 
+    let has_selector = dfl_selector.is_some();
     let rope_bytes = rope.len();
     let gguf_file = gguf_path.as_ref().and_then(|p| fs::File::open(p).ok());
     let mut engine = Engine {
@@ -1701,6 +1872,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         dfl_model,
         dfl_in,
         dfl_out,
+        dfl_selector,
         ver_probe,
         _pool: pool,
     };
@@ -1709,7 +1881,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&bind_addr)?;
     eprintln!(
-        "ax8860_serve ready on http://{bind_addr} mode={mode} vocab={vocab_size} rope_bytes={rope_bytes} gguf_embd={has_gguf} ple={has_ple} load={:.2}s",
+        "ax8860_serve ready on http://{bind_addr} mode={mode} vocab={vocab_size} rope_bytes={rope_bytes} gguf_embd={has_gguf} ple={has_ple} selector={has_selector} load={:.2}s",
         t_load.elapsed().as_secs_f64()
     );
 
@@ -1729,7 +1901,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         match (method.as_str(), path.as_str()) {
             ("GET", "/health") => {
                 let resp = format!(
-                    "{{\"status\":\"ok\",\"backend\":\"ax8860\",\"model\":\"qwen4-35b-a3b-nvfp4\",\"mode\":\"{mode}\",\"vocab\":{vocab_size},\"rope_bytes\":{rope_bytes},\"gguf_embd\":{has_gguf}}}"
+                    "{{\"status\":\"ok\",\"backend\":\"ax8860\",\"model\":\"qwen4-35b-a3b-nvfp4\",\"mode\":\"{mode}\",\"vocab\":{vocab_size},\"rope_bytes\":{rope_bytes},\"gguf_embd\":{has_gguf},\"selector\":{has_selector}}}"
                 );
                 let _ = write_http(&mut stream, "200 OK", "application/json", &resp);
             }

@@ -18,6 +18,9 @@ mod plan_test;
 mod runtime;
 #[cfg(test)]
 mod runtime_test;
+pub mod selector;
+#[cfg(test)]
+mod selector_test;
 #[allow(dead_code)]
 mod transcode;
 #[cfg(test)]
