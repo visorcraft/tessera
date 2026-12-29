@@ -82,6 +82,7 @@ type SysDeinitFn = unsafe extern "C" fn() -> c_int;
 type MemAllocFn =
     unsafe extern "C" fn(*mut u64, *mut *mut c_void, u64, u32, *const c_char) -> c_int;
 type MemFreeFn = unsafe extern "C" fn(u64, *mut c_void) -> c_int;
+type MemCacheFn = unsafe extern "C" fn(u64, *mut c_void, u64) -> c_int;
 
 type InitFn = unsafe extern "C" fn(*const AxEngineNpuAttr) -> c_int;
 type GetVersionFn = unsafe extern "C" fn() -> *const c_char;
@@ -98,6 +99,8 @@ pub(super) struct Api {
     pub version: String,
     pub mem_alloc: MemAllocFn,
     pub mem_free: MemFreeFn,
+    pub mem_flush: MemCacheFn,
+    pub mem_invalidate: MemCacheFn,
     pub create_handle: CreateHandleFn,
     pub destroy_handle: DestroyHandleFn,
     pub create_context: CreateContextFn,
@@ -122,6 +125,8 @@ impl Api {
         let sys_deinit: SysDeinitFn = unsafe { sys_lib.function("AX_SYS_Deinit")? };
         let mem_alloc: MemAllocFn = unsafe { sys_lib.function("AX_SYS_MemAlloc")? };
         let mem_free: MemFreeFn = unsafe { sys_lib.function("AX_SYS_MemFree")? };
+        let mem_flush: MemCacheFn = unsafe { sys_lib.function("AX_SYS_MflushCache")? };
+        let mem_invalidate: MemCacheFn = unsafe { sys_lib.function("AX_SYS_MinvalidateCache")? };
 
         let get_version: GetVersionFn = unsafe { engine_lib.function("AX_ENGINE_GetVersion")? };
         let engine_init: InitFn = unsafe { engine_lib.function("AX_ENGINE_Init")? };
@@ -162,6 +167,8 @@ impl Api {
             version,
             mem_alloc,
             mem_free,
+            mem_flush,
+            mem_invalidate,
             create_handle,
             destroy_handle,
             create_context,
