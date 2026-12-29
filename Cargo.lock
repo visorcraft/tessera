@@ -62,14 +62,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
-name = "ax-tinyc"
-version = "0.1.0"
-source = "git+https://github.com/kindlingai/open-ax6680.git?rev=0c04cbf56714068d386ebec64ae49f1b3c84ac0a#0c04cbf56714068d386ebec64ae49f1b3c84ac0a"
-dependencies = [
- "flatbuffers",
-]
-
-[[package]]
 name = "base16ct"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1635,6 +1627,15 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "open-ax6680-tinyc"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2bea1d8cb4d2cfe482bb316caab35cfda252564140def14b386c3499a85f8eb"
+dependencies = [
+ "flatbuffers",
+]
 
 [[package]]
 name = "opus-pure"
@@ -3715,11 +3716,11 @@ dependencies = [
 name = "tessera-gpukit"
 version = "0.1.0"
 dependencies = [
- "ax-tinyc",
  "libc",
  "objc2",
  "objc2-foundation",
  "objc2-metal",
+ "open-ax6680-tinyc",
  "serde_json",
  "tessera-dl",
  "tessera-engine-settings",

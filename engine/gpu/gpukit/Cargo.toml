@@ -14,10 +14,10 @@ cuda = ["tessera-dl/cuda", "tessera-engine-settings/cuda"]
 rocm = ["tessera-dl/rocm", "tessera-engine-settings/rocm"]
 intel = []
 # AX8860P NPU backend. libax_sys.so and libax_engine.so load at runtime.
-ax8860 = ["dep:ax-tinyc"]
+ax8860 = ["dep:open-ax6680-tinyc"]
 
 [dependencies]
-ax-tinyc = { git = "https://github.com/kindlingai/open-ax6680.git", rev = "0c04cbf56714068d386ebec64ae49f1b3c84ac0a", optional = true }
+open-ax6680-tinyc = { version = "0.1.1", optional = true }
 thiserror = "2"
 tessera-dl = { workspace = true }
 tessera-engine-settings = { workspace = true }
