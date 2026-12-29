@@ -67,12 +67,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     })();
 
-    for ptr in inputs {
-        ctx.free(ptr);
-    }
-    for ptr in outputs {
-        ctx.free(ptr);
-    }
+    tessera_ax8860::runner::free_io(&ctx, &inputs, &outputs);
     run_result
 }
 
