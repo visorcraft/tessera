@@ -15,12 +15,12 @@ mod runtime;
 mod runtime_test;
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{NonNull, null_mut};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::device::{Caches, Device};
-use crate::launch::{KernelArgs, Launch};
+use crate::launch::{Bound, KernelArgs, Launch};
 use crate::platform::Asked;
 use crate::{Error, Limits, Platform, backend::Backend};
 use runtime::{Api, AxEngineIo, AxEngineIoBuffer, AxEngineIoInfo, check};
@@ -94,6 +94,7 @@ pub struct Graph;
 /// Tensor metadata reported by `AX_ENGINE_GetIOInfo`.
 #[derive(Clone, Debug)]
 pub struct IoSpec {
+    pub name: String,
     pub bytes: u64,
     pub shape: Vec<i32>,
 }
@@ -135,7 +136,15 @@ fn read_io_specs(ptr: *mut runtime::AxEngineIoMeta, count: u32) -> Vec<IoSpec> {
         } else {
             Vec::new()
         };
+        let name = if meta.p_name.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(meta.p_name) }
+                .to_string_lossy()
+                .into_owned()
+        };
         specs.push(IoSpec {
+            name,
             bytes: meta.n_size,
             shape,
         });
@@ -155,7 +164,7 @@ fn build_platform(api: &Api) -> Platform {
             group_bytes: 0,
             dynamic_group_bytes: 0,
             group_threads: 1,
-            compiler: false,
+            compiler: true,
             pdl: false,
             msl_bfloat: true,
             tensor_ops: true,
@@ -210,6 +219,30 @@ impl Context {
             }
         }
         Err(Error::Ax8860(format!("unknown CMM pointer {vir_ptr:#x}")))
+    }
+
+    /// Flush CPU cache for a CMM span before NPU read.
+    pub fn flush_cache(&self, vir_ptr: u64, len: usize) -> Result<(), Error> {
+        if len == 0 {
+            return Ok(());
+        }
+        let (phy, _) = self.resolve_span(vir_ptr, len)?;
+        check(
+            unsafe { (self.0.api.mem_flush)(phy, vir_ptr as *mut c_void, len as u64) },
+            "AX_SYS_MflushCache",
+        )
+    }
+
+    /// Invalidate CPU cache for a CMM span after NPU write.
+    pub fn invalidate_cache(&self, vir_ptr: u64, len: usize) -> Result<(), Error> {
+        if len == 0 {
+            return Ok(());
+        }
+        let (phy, _) = self.resolve_span(vir_ptr, len)?;
+        check(
+            unsafe { (self.0.api.mem_invalidate)(phy, vir_ptr as *mut c_void, len as u64) },
+            "AX_SYS_MinvalidateCache",
+        )
     }
 
     /// Compile and load a native `KernelDesc` through `compiler`.
@@ -279,46 +312,28 @@ impl Context {
                 model.outputs.len()
             )));
         }
-        let allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
         let mut in_bufs = Vec::with_capacity(inputs.len());
         for (i, &vir) in inputs.iter().enumerate() {
-            let block = allocs
-                .get(&vir)
-                .ok_or_else(|| Error::Ax8860(format!("unknown input[{i}] CMM ptr {vir:#x}")))?;
             let need = model.inputs[i].bytes as usize;
-            if block.size < need {
-                return Err(Error::Ax8860(format!(
-                    "input[{i}] buffer too small: {} < {need}",
-                    block.size
-                )));
-            }
+            let (phy, avail) = self.resolve_span(vir, need)?;
             in_bufs.push(AxEngineIoBuffer {
-                phy_addr: block.phy_addr,
+                phy_addr: phy,
                 p_vir_addr: vir as *mut c_void,
-                n_size: block.size as u64,
+                n_size: avail as u64,
                 ..Default::default()
             });
         }
         let mut out_bufs = Vec::with_capacity(outputs.len());
         for (i, &vir) in outputs.iter().enumerate() {
-            let block = allocs
-                .get(&vir)
-                .ok_or_else(|| Error::Ax8860(format!("unknown output[{i}] CMM ptr {vir:#x}")))?;
             let need = model.outputs[i].bytes as usize;
-            if block.size < need {
-                return Err(Error::Ax8860(format!(
-                    "output[{i}] buffer too small: {} < {need}",
-                    block.size
-                )));
-            }
+            let (phy, avail) = self.resolve_span(vir, need)?;
             out_bufs.push(AxEngineIoBuffer {
-                phy_addr: block.phy_addr,
+                phy_addr: phy,
                 p_vir_addr: vir as *mut c_void,
-                n_size: block.size as u64,
+                n_size: avail as u64,
                 ..Default::default()
             });
         }
-        drop(allocs);
 
         let mut io = AxEngineIo {
             p_inputs: in_bufs.as_mut_ptr(),
@@ -473,10 +488,9 @@ impl Device for Context {
         Ok(())
     }
 
-    fn compile(&self, _source: &str, _entry: &str) -> Result<Self::Kernel, Error> {
-        Err(Error::Ax8860(
-            "source compilation is unsupported; use Context::load_axmodel".to_string(),
-        ))
+    fn compile(&self, source: &str, _entry: &str) -> Result<Self::Kernel, Error> {
+        let bytes = compiler::compile_asm(source)?;
+        self.load_axmodel(&bytes)
     }
 
     fn finish(&self) -> Result<Option<f64>, Error> {
@@ -484,19 +498,42 @@ impl Device for Context {
     }
 }
 
+/// Split pointer arguments in `args` into `(inputs, outputs)`.
+pub(crate) fn split_launch_ptrs(
+    args: &KernelArgs,
+    n_in: usize,
+    n_out: usize,
+) -> Result<(Vec<u64>, Vec<u64>), Error> {
+    let mut ptrs = Vec::with_capacity(n_in + n_out);
+    for arg in args.bound() {
+        if let Bound::Pointer(p) = arg {
+            ptrs.push(p);
+        }
+    }
+    let expect = n_in + n_out;
+    if ptrs.len() != expect {
+        return Err(Error::Ax8860(format!(
+            "launch pointer count mismatch: got {}, expected {expect} ({n_in} in + {n_out} out)",
+            ptrs.len()
+        )));
+    }
+    let outputs = ptrs.split_off(n_in);
+    Ok((ptrs, outputs))
+}
+
 impl Launch for Context {
     type Kernel = Kernel;
 
     fn launch(
         &self,
-        _kernel: &Self::Kernel,
+        kernel: &Self::Kernel,
         _grid: (u32, u32, u32),
         _block: (u32, u32, u32),
         _shared_bytes: u32,
-        _args: &mut KernelArgs,
+        args: &mut KernelArgs,
     ) -> Result<(), Error> {
-        Err(Error::Ax8860(
-            "generic grid launch is unsupported; use Context::run_sync".to_string(),
-        ))
+        let (inputs, outputs) =
+            split_launch_ptrs(args, kernel.inputs().len(), kernel.outputs().len())?;
+        self.run_sync(kernel, &inputs, &outputs)
     }
 }

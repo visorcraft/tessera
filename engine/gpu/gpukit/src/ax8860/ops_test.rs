@@ -6,7 +6,9 @@ use super::ops::{
     LayerConfig, PREFILL_TILE_M, gdn_step_kernel, layer_kernels, linear_kernel, qsa_attn_kernel,
     rope_kernel, select_tile, silu_mul_kernel,
 };
+use super::split_launch_ptrs;
 use crate::Error;
+use crate::launch::KernelArgs;
 
 struct MockCompiler;
 
@@ -109,5 +111,12 @@ fn compiles_w4a8_linear() {
     assert!(c2_compiler.compile(&c2).unwrap().len() > 1024);
 
     let vq3 = linear_kernel("vq3", 64, 4096, 2048, QuantFormat::Vq3, Dtype::Bf16, false);
-    assert!(tinyc.compile(&vq3).is_err());
+    assert!(tinyc.compile(&vq3).is_err() && compile_asm("bad").is_err());
+    let mut args = KernelArgs::new();
+    args.device_ptr(1).device_ptr(2).device_ptr(3).u32(64);
+    assert_eq!(
+        split_launch_ptrs(&args, 2, 1).unwrap(),
+        (vec![1, 2], vec![3])
+    );
+    assert!(split_launch_ptrs(&args, 2, 2).is_err());
 }
