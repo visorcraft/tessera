@@ -1,9 +1,15 @@
 //! AX8860P NPU backend. `libax_sys.so` and `libax_engine.so` load at runtime.
 
+pub mod compiler;
+pub mod kernel_ir;
 #[cfg_attr(not(test), allow(dead_code))]
 mod lut;
 #[cfg(test)]
 mod lut_test;
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod ops;
+#[cfg(test)]
+mod ops_test;
 mod runtime;
 #[cfg(test)]
 mod runtime_test;
@@ -21,6 +27,47 @@ use runtime::{Api, AxEngineIo, AxEngineIoBuffer, AxEngineIoInfo, check};
 
 const CMM_ALIGN: u32 = 128;
 const CMM_TAG: &[u8] = b"tessera_ax8860\0";
+
+/// Blocks SIGTERM, SIGINT, and SIGHUP during `AX_ENGINE_RunSync`.
+#[cfg(target_os = "linux")]
+struct RunSyncSignalGuard {
+    old: libc::sigset_t,
+}
+
+#[cfg(target_os = "linux")]
+impl RunSyncSignalGuard {
+    fn enter() -> Self {
+        let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::sigaddset(&mut set, libc::SIGINT);
+            libc::sigaddset(&mut set, libc::SIGHUP);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
+        }
+        Self { old }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RunSyncSignalGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &self.old, null_mut());
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct RunSyncSignalGuard;
+
+#[cfg(not(target_os = "linux"))]
+impl RunSyncSignalGuard {
+    fn enter() -> Self {
+        Self
+    }
+}
 
 struct CmmBlock {
     phy_addr: u64,
@@ -138,11 +185,41 @@ impl Context {
 
     /// Physical address of a buffer from `Device::alloc`.
     pub fn phys_addr(&self, vir_ptr: u64) -> Result<u64, Error> {
+        let (phy, _) = self.resolve_span(vir_ptr, 0)?;
+        Ok(phy)
+    }
+
+    /// Resolve a base or interior CMM pointer and byte length.
+    pub fn resolve_span(&self, vir_ptr: u64, len: usize) -> Result<(u64, usize), Error> {
         let allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
-        allocs
-            .get(&vir_ptr)
-            .map(|b| b.phy_addr)
-            .ok_or_else(|| Error::Ax8860(format!("unknown CMM pointer {vir_ptr:#x}")))
+        if let Some(block) = allocs.get(&vir_ptr) {
+            if len > block.size {
+                return Err(Error::Ax8860(format!(
+                    "CMM access out of bounds: {len} > {}",
+                    block.size
+                )));
+            }
+            return Ok((block.phy_addr, block.size));
+        }
+        for (&base, block) in allocs.iter() {
+            if vir_ptr >= base {
+                let off = (vir_ptr - base) as usize;
+                if off < block.size && len <= block.size - off {
+                    return Ok((block.phy_addr + off as u64, block.size - off));
+                }
+            }
+        }
+        Err(Error::Ax8860(format!("unknown CMM pointer {vir_ptr:#x}")))
+    }
+
+    /// Compile and load a native `KernelDesc` through `compiler`.
+    pub fn load_kernel(
+        &self,
+        compiler: &impl compiler::Compiler,
+        desc: &kernel_ir::KernelDesc,
+    ) -> Result<Kernel, Error> {
+        let bytes = compiler.compile(desc)?;
+        self.load_axmodel(&bytes)
     }
 
     /// Load a compiled `.axmodel` binary into the NPU engine.
@@ -252,6 +329,7 @@ impl Context {
             p_io_setting: null_mut(),
             u64_reserved: [0; 11],
         };
+        let _guard = RunSyncSignalGuard::enter();
         check(
             unsafe { (model.api.run_sync)(model.handle, &mut io) },
             "AX_ENGINE_RunSync",
