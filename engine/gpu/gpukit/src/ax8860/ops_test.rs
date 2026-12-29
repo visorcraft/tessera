@@ -1,4 +1,6 @@
-use super::compiler::{Compiler, TinycCompiler};
+use ax_tinyc::compile::CodeTable;
+
+use super::compiler::{Compiler, TinycCompiler, compile_asm};
 use super::kernel_ir::{CMM_ALIGN, Dtype, EuOp, KernelDesc, QuantFormat, TensorSpec};
 use super::ops::{
     LayerConfig, PREFILL_TILE_M, gdn_step_kernel, layer_kernels, linear_kernel, qsa_attn_kernel,
@@ -95,8 +97,16 @@ fn compiles_layer_plan() {
 fn compiles_w4a8_linear() {
     let tinyc = TinycCompiler::default();
     let mm = linear_kernel("w4a8", 64, 4096, 2048, QuantFormat::W4A8, Dtype::U8, false);
-    let blob = tinyc.compile(&mm).unwrap();
-    assert!(blob.len() > 1024);
+    let asm = tinyc.emit_asm(&mm).unwrap();
+    assert!(asm.starts_with(".axasm 1\n"));
+    assert_eq!(compile_asm(&asm).unwrap(), tinyc.compile(&mm).unwrap());
+
+    let c2_compiler = TinycCompiler {
+        scale: 1.0,
+        codes: Some(CodeTable([0x1234; 256])),
+    };
+    let c2 = linear_kernel("c2", 64, 4096, 2048, QuantFormat::Code2, Dtype::U8, false);
+    assert!(c2_compiler.compile(&c2).unwrap().len() > 1024);
 
     let vq3 = linear_kernel("vq3", 64, 4096, 2048, QuantFormat::Vq3, Dtype::Bf16, false);
     assert!(tinyc.compile(&vq3).is_err());

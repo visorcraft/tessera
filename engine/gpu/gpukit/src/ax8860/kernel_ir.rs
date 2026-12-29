@@ -43,6 +43,7 @@ impl Dtype {
 pub enum QuantFormat {
     S4,
     W4A8,
+    Code2,
     Nf4Fp8Lut,
     Lm16Fp8Lut,
     NvFp4,
@@ -53,6 +54,7 @@ impl QuantFormat {
     /// Nominal bits per weight including group scales.
     pub const fn bits_per_weight(self) -> f32 {
         match self {
+            Self::Code2 => 2.0,
             Self::Vq3 => 2.67,
             Self::W4A8 | Self::S4 => 4.0,
             Self::Nf4Fp8Lut | Self::Lm16Fp8Lut => 4.25,
@@ -64,6 +66,7 @@ impl QuantFormat {
         match self {
             Self::S4 => "s4",
             Self::W4A8 => "w4a8",
+            Self::Code2 => "code2",
             Self::Nf4Fp8Lut => "nf4_fp8_lut",
             Self::Lm16Fp8Lut => "lm16_fp8_lut",
             Self::NvFp4 => "nvfp4",
@@ -147,6 +150,7 @@ pub fn align_up(value: usize, align: usize) -> Result<usize, Error> {
 /// Execution-unit operation lowered by the Neutron v7 backend.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EuOp {
+    /// CONV quantized linear projection.
     Linear {
         m: usize,
         n: usize,
@@ -156,11 +160,9 @@ pub enum EuOp {
         act: Dtype,
         residual: bool,
     },
-    RmsNorm {
-        rows: usize,
-        dim: usize,
-        eps: f32,
-    },
+    /// TENG RMS normalization.
+    RmsNorm { rows: usize, dim: usize, eps: f32 },
+    /// TENG rotary position embedding.
     Rope {
         rows: usize,
         heads: usize,
@@ -168,10 +170,9 @@ pub enum EuOp {
         n_freqs: usize,
         theta: f32,
     },
-    SiluMul {
-        rows: usize,
-        dim: usize,
-    },
+    /// TENG gated SiLU multiply.
+    SiluMul { rows: usize, dim: usize },
+    /// GDN recurrent step with one-hot accept.
     GdnStep {
         q_len: usize,
         n_heads: usize,
@@ -179,6 +180,7 @@ pub enum EuOp {
         quant: QuantFormat,
         one_hot_accept: bool,
     },
+    /// Sparse QSA attention with page-major tail.
     QsaAttn {
         q_len: usize,
         n_layers: usize,
@@ -188,16 +190,15 @@ pub enum EuOp {
         page_size: usize,
         tail_rows: usize,
     },
+    /// MoE top-k expert router.
     MoeRouter {
         rows: usize,
         hidden: usize,
         n_experts: usize,
         top_k: usize,
     },
-    SdmaCopy {
-        bytes: usize,
-        hfm_dec: bool,
-    },
+    /// SDMA copy or Huffman decode.
+    SdmaCopy { bytes: usize, hfm_dec: bool },
 }
 
 impl EuOp {
