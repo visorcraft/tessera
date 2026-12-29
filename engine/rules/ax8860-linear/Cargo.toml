@@ -12,5 +12,6 @@ tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
+ax-sim = { git = "https://github.com/kindlingai/open-ax6680.git", rev = "0c04cbf56714068d386ebec64ae49f1b3c84ac0a" }
 tessera-gpukit = { workspace = true, features = ["ax8860"] }
 tessera-testkit = { workspace = true }
